@@ -5,7 +5,10 @@ def main():
     args = parse_arguments()
     simple_tic = TICAnalysis(
         args.fasta_file,
-        args.zotu_table
+        args.zotu_table,
+        silva_144_taxonomy=args.silva_144,
+        assign_to_known=args.assign_to_known,
+        bottom_up=args.bottom_up
         )
     threshold = {
         "species": args.species_thr,

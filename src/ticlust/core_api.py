@@ -6,7 +6,7 @@ from ticlust import __version__
 VERSION = __version__
 
 
-def parse_arguments():
+def parse_arguments(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "-f",
@@ -41,8 +41,31 @@ def parse_arguments():
     parser.add_argument(
         "-t",
         "--threads",
-        default=int(cpu_count() * 0.75),
+        default=max(1, int((cpu_count() or 1) * 0.75)),
         help="Number of threads to use"
+    )
+    parser.add_argument(
+        "--silva-144",
+        action="store_true",
+        help="The tax= values are exactly what SINA/SILVA 144 or newer writes "
+             "(Domain;Kingdom;Phylum;Class;Order;Family;Genus;Source). TIClust then works "
+             "with 8 ranks and also writes '-8Levels' files. Leave it off for SILVA 138 and older."
+    )
+    parser.add_argument(
+        "--assign-to-known",
+        action="store_true",
+        help="Before making new FOTUs/GOTUs/SOTUs, give zOTUs with an unknown family, genus or "
+             "species the name of their best hit among the known taxa of the same lineage, if it "
+             "reaches that rank's threshold. Every such change is listed in Map-Assigned-By-TIC.tab."
+    )
+    parser.add_argument(
+        "--bottom-up",
+        action="store_true",
+        help="Cluster from species up to family (SOTUs first, then GOTUs from one zOTU per SOTU, "
+             "then FOTUs from one zOTU per GOTU) instead of from family down to species. Nearly "
+             "identical zOTUs are then always compared at species level; the genus and family "
+             "thresholds hold between those representative zOTUs, so a single zOTU can be a "
+             "little further away."
     )
     parser.add_argument(
         "-v",
@@ -50,12 +73,12 @@ def parse_arguments():
         action="version",
         version=f"%(prog)s {VERSION}"
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     input_fasta_file = Path(args.fasta_file).resolve()
     zotu_table = str(Path(args.zotu_table).resolve()) if args.zotu_table else None
     args.fasta_file = str(input_fasta_file)
     args.zotu_table = zotu_table  # None if not provided
-    args.threads = int(args.threads)
+    args.threads = max(1, int(args.threads))
     args.species_thr = float(args.species_thr)
     args.genera_thr = float(args.genera_thr)
     args.family_thr = float(args.family_thr)

@@ -70,16 +70,65 @@ python3 -m ticlust -f <path/to/taxed_fasta_file.fasta> -z <path/to/zotu_table.ts
 ```
 
 
+## SILVA 144 or newer: `--silva-144`
+
+Since release 144, SILVA puts a **Kingdom** (e.g. *Bacillati*) between the Domain and the Phylum, and adds a
+"source" entry (e.g. *metagenome*) after the Genus. Pass the taxonomy exactly as SINA/SILVA writes it and add
+`--silva-144` (in Python: `TICAnalysis(..., silva_144_taxonomy=True)`):
+
+```bash
+ticlust -f <path/to/taxed_fasta_file.fasta> -z <path/to/zotu_table.tsv> --silva-144
+```
+
+- TIClust then works with 8 ranks: `Domain;Kingdom;Phylum;Class;Order;Family;Genus;Species`. The source entry is
+  ignored. The Kingdom is part of every lineage, so zOTUs from different Kingdoms are never clustered together.
+- Every output file with taxonomy is written twice: the normal file with 7 ranks (the Kingdom taken out) and a
+  `<name>-8Levels.<ext>` file with all 8 ranks.
+- Leave the switch off for SILVA 138 and older (7 ranks). TIClust does not guess: it only warns if the input
+  looks like SILVA 144 without the switch (a 2nd rank ending in `-ati`), or the other way round.
+
+## Options that change how zOTUs are clustered
+
+Both are off by default.
+
+- `--assign-to-known` (`assign_to_known=True`): before making new FOTUs, GOTUs or SOTUs, a zOTU whose family,
+  genus or species is unknown is compared with the zOTUs of the same lineage whose rank *is* known. If its best
+  hit reaches that rank's threshold, it takes the hit's name (ties: the alphabetically first name). Every such
+  change is listed in `Map-Assigned-By-TIC.tab` (zOTU, rank, assigned name, best hit, % identity).
+- `--bottom-up` (`bottom_up=True`): clusters from species up to family instead of from family down to species.
+  Inside each lineage, SOTUs are made first, then GOTUs from one representative zOTU per SOTU, then FOTUs from
+  one representative per GOTU (most reads in the zOTU table; without a table the longest sequence; ties: the
+  lowest zOTU ID). Nearly identical zOTUs are then always compared at species level. The genus and family
+  thresholds hold between the representatives, so a single zOTU can be up to about 1.3 percentage points
+  further from its GOTU's or FOTU's representative.
+
+The thresholds must not get looser at lower ranks (species >= genus >= family); otherwise TIClust stops with
+an error.
+
 ## Outputs
 
 TIC will create a directory (i.e: `TIC-WD`) in the same directory of the input FASTA file. Inside the directory resides files listed below:
 
-1. `TIC-FullTaxonomy.fasta`: *bacterial* sequences with full-level taxonomy filled by TIC
+1. `TIC-FullTaxonomy-Sequences.fasta`: *bacterial* sequences with full-level taxonomy filled by TIC
 2. `Map-FOTU-GOTU.tab`: two columns 'FOTU' and 'GOTU' which maps genus-level clusters (i.e: GOTUs or gOTUs) to their parent family-level clusters (i.e: FOTUs or fOTUs)
 3. `Map-GOTU-SOTU.tab`: two columns 'GOTU' and 'SOTU' which maps species-level clusters (i.e: SOTUs or sOTUs) to their parent genus-level clusters (i.e: GOTUs or gOTUs)
-4. `Map-SOTU-ZOTU.tab`: two columns 'SOTU' and 'ZOTU' which maps zero-radius operational taxonomic units (i.e: ZOTUs or zOTUs) to their parent species-level clusters (i.e: SOTUs or sOTUs)
+4. `Map-SOTU-ZOTU.tab`: two columns 'SOTU' and 'ZOTU' which maps zero-radius operational taxonomic units (i.e: ZOTUs or zOTUs) to their parent species-level clusters (i.e: SOTUs or sOTUs). The first zOTU of each SOTU is its main zOTU (most reads; ties: lowest zOTU ID), the same one used in `SOTUs-Seq.fasta`.
 5. `Non-Bacteria-Sequences.fasta`: all non-bacterial sequences in input FASTA file.
+6. With a zOTU table: `SOTUs-Table.tab`, `SOTUs-Seq.fasta`, `<table name>_OnlyBacteria-FullTaxonomy.tab` and, if there are non-bacterial zOTUs, `<table name>_All-FullTaxonomy.tab`.
+7. With `--assign-to-known`: `Map-Assigned-By-TIC.tab`. With `--silva-144`: a `-8Levels` copy of every file with taxonomy.
 
+About the names in these files:
+
+- **Ranks:** the first rank is the **Domain** (*Bacteria*, *Archaea*, ...). Unknown ranks are written `NA-Domain`,
+  `NA-Kingdom`, `NA-Phylum`, ... (TIClust 1.x called the first rank "kingdom" and wrote `NA-Kingdom` for an unknown
+  Domain; such files are still read correctly). TIClust reads these placeholders as unknown, so for a zOTU
+  whose phylum was filled in, `Taxonomy.last_known_level` of an output lineage is `domain`; use
+  `Taxonomy.full_level('species')` (or any rank) to read the name at a rank in an output file.
+- **FOTU/GOTU/SOTU numbers** are running numbers per rank, ordered by the lowest zOTU each cluster contains (the SOTU
+  that contains Zotu1 is `SOTU1`; `Zotu2` comes before `Zotu10`). They depend only on which zOTUs are clustered
+  together, so the same input always gives the same numbers. They are labels within one run: never merge tables
+  from different runs or data sets by these IDs. If the input already contains names like `GOTU12`, they are kept
+  as real names and new numbers start after them.
 
 ## Advantages
 

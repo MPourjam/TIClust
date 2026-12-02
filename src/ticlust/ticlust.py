@@ -5,7 +5,6 @@ import re
 import tempfile
 import shutil
 import pathlib as pl
-import hashlib
 from logging import Logger
 from os import cpu_count
 from .logger import ticlust_logger
@@ -13,11 +12,43 @@ from collections import defaultdict, OrderedDict
 from typing import List, Dict, Set, Tuple, Optional, Union
 from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
-from .ticlust_helper.utils import system_sub, onelinefasta
+from .ticlust_helper.utils import system_sub
 from .ticlust_helper.config import tic_configs
+
+DEFAULT_THREADS = max(1, int((cpu_count() or 1) * 0.75))
+# A rank filled in by TIClust while clustering, e.g. 'NA_phylum__Bacteria'
+NA_FILLER_REGEX = re.compile(r"^NA_(?P<level>[A-Za-z]+)__.*$")
+# SILVA >= 144 Kingdom names end in '-ati' (e.g. 'Bacillati', 'Pseudomonadati--other')
+SILVA_KINGDOM_REGEX = re.compile(r"^[A-Za-z]+ati(?:--other)?$")
+# Prefixes of the names TIClust makes up for unknown ranks
+MADE_UP_PREFIX = {'family': 'FOTU', 'genus': 'GOTU', 'species': 'SOTU'}
+
+
+def id_sort_key(seq_id: str) -> tuple:
+    """
+    Natural order of sequence IDs: numbers inside the ID are compared as numbers
+    ('Zotu2' before 'Zotu10'). IDs that compare equal that way ('Zotu5', 'zotu5')
+    are ordered by their full text, so the order is always complete.
+    """
+    seq_id = str(seq_id)
+    parts = tuple(
+        (0, int(part)) if part.isdigit() else (1, part.lower())
+        for part in re.split(r"(\d+)", seq_id) if part
+    )
+    return parts, seq_id
+
+
+def na_filler_to_placeholder(rank_value: str) -> str:
+    """'NA_phylum__Bacteria' -> 'NA-Phylum'; any other value is returned unchanged."""
+    match = NA_FILLER_REGEX.match(rank_value)
+    return f"NA-{match.group('level').capitalize()}" if match else rank_value
 
 
 class Taxonomy:
+    """
+    Taxonomy with 7 ranks: domain;phylum;class;order;family;genus;species
+    (SILVA 138 and older). See Taxonomy8 for SILVA >= 144.
+    """
 
     output_delimiter = '___'
     delimiter = ';'  # Default delimiter for taxonomy
@@ -25,17 +56,16 @@ class Taxonomy:
     # Add regex template and update the tax_regex to include the user-given tax_tag.
     tax_tag = 'tax='
     tax_regex = re.compile(r"(?P<tax_tag>tax=)(?P<tax>([^;]*;)*[^;]*;?)$", re.IGNORECASE)
-    complete_taxonomy_length = 8
     level_tax_map = [
-        'kingdom',
+        'domain',
         'phylum',
         'class',
         'order',
         'family',
         'genus',
         'species'
-        # 'ZOTU'
     ]
+    complete_taxonomy_length = len(level_tax_map)
     invalid_tax_rgx = [
         re.compile(r"uncultured", re.IGNORECASE),
         re.compile(r"unclassified", re.IGNORECASE),
@@ -53,20 +83,13 @@ class Taxonomy:
         # NOTE incertae sedis could have sublevels
         re.compile(r"incertae", re.IGNORECASE),
     ]
+    # 'NA-Kingdom' is also how TIClust < 2.0 wrote an unknown Domain
     unknown_tax_reg = re.compile(
-        r"NA-(Kingdom|Phylum|Class|Order|Family|Genus|Species|ZOTU)+",
+        r"NA-(Domain|Kingdom|Phylum|Class|Order|Family|Genus|Species|ZOTU)+",
         re.IGNORECASE
     )
 
-    hypo_full_tax_list = [
-        "NA-Kingdom",
-        "NA-Phylum",
-        "NA-Class",
-        "NA-Order",
-        "NA-Family",
-        "NA-Genus",
-        "NA-Species"
-    ]
+    hypo_full_tax_list = [f"NA-{level.capitalize()}" for level in level_tax_map]
 
     def __init__(self, tax_str: str, delimiter: str = None):
         """
@@ -154,14 +177,8 @@ class Taxonomy:
         clean_full_path = cls.hypo_full_tax_list.copy()
         tax_list_ = tax_str.split(delimiter)
         for ind, _ in enumerate(clean_full_path):
-            valid_tax = True
             curr_tax = tax_list_[ind] if ind < len(tax_list_) else ''
-            for invalid_tax in cls.invalid_tax_rgx:
-                invalid_tax_match = invalid_tax.search(curr_tax)
-                if invalid_tax_match:
-                    valid_tax = False
-                    break
-            if valid_tax and curr_tax:
+            if cls.is_valid_name(curr_tax):
                 clean_full_path[ind] = curr_tax
 
         clean_longest_continuous_path = []
@@ -174,33 +191,59 @@ class Taxonomy:
 
         return delimiter.join(clean_full_path)
 
+    @classmethod
+    def is_valid_name(cls, name: str) -> bool:
+        """
+        A rank value is a usable name unless it is empty, matches one of the
+        invalid patterns (e.g. 'uncultured') or is a placeholder like 'NA-Phylum'.
+        """
+        if not name:
+            return False
+        if any(invalid_tax.search(name) for invalid_tax in cls.invalid_tax_rgx):
+            return False
+        return not cls.unknown_tax_reg.match(name)
+
+    def _rank(self, level: str) -> str:
+        return self.full_tax_list[self.level_tax_map.index(level)]
+
     @property
-    def kingdom(self):
-        return self.full_tax_list[0]
+    def domain(self):
+        return self._rank('domain')
 
     @property
     def phylum(self):
-        return self.full_tax_list[1]
+        return self._rank('phylum')
 
     @property
     def class_(self):
-        return self.full_tax_list[2]
+        return self._rank('class')
 
     @property
     def order(self):
-        return self.full_tax_list[3]
+        return self._rank('order')
 
     @property
     def family(self):
-        return self.full_tax_list[4]
+        return self._rank('family')
 
     @property
     def genus(self):
-        return self.full_tax_list[5]
+        return self._rank('genus')
 
     @property
     def species(self):
-        return self.full_tax_list[6]
+        return self._rank('species')
+
+    def full_level(self, level: str) -> str:
+        """
+        The name at `level` in the full path, also after an unknown rank, e.g. 'SOTU3' in
+        'Bacteria;NA-Phylum;NA-Class;NA-Order;FOTU1;GOTU2;SOTU3' (TIClust's output style);
+        '' if that rank is unknown. get_level() instead stops at the first unknown rank.
+        """
+        full_path = self.full_tax_list
+        level_ind = self.level_tax_map.index(level)
+        name = full_path[level_ind] if level_ind < len(full_path) else ''
+        return name if self.is_valid_name(name) else ''
 
     def get_level(self, level: str) -> str:
         tax_level_ind = self.level_tax_map.index(level)
@@ -274,7 +317,7 @@ class Taxonomy:
             tax_ += self.delimiter.join(sliced_tax[::-1])
         if ret_type == 'Taxonomy':
             # NOTE tax_ is a string without tax_tag. Thus we add tax_tag to it.
-            return Taxonomy("tax=" + tax_)
+            return type(self)("tax=" + tax_)
         if ret_type == 'str':
             return tax_
         raise ValueError(f"Invalid return type {ret_type}")
@@ -304,7 +347,7 @@ class Taxonomy:
         return f'<{self.__class__.__name__}>{self.tax_str}'
 
     def __str__(self):
-        if self.kingdom.lower() == 'bacteria'.lower():
+        if self.domain.lower() == 'bacteria'.lower():
             tax_str_ = f'{self.tax_tag}{self.tax_str}'
         elif self.tax_str == '':
             tax_str_ = ''
@@ -313,7 +356,8 @@ class Taxonomy:
         return tax_str_
 
     def __hash__(self):
-        return hash(self.tax_str)
+        # case-insensitive, like __eq__
+        return hash(self.tax_str.lower())
 
     def __bool__(self):
         return bool(self.tax_str)
@@ -322,6 +366,30 @@ class Taxonomy:
         # NOTE taxonomy should not be case-sensitive
         tax_str_eq = self.tax_str.lower() == other.tax_str.lower()
         return tax_str_eq
+
+
+class Taxonomy8(Taxonomy):
+    """
+    Taxonomy with 8 ranks, as SILVA >= 144 writes it:
+    domain;kingdom;phylum;class;order;family;genus;species
+    """
+
+    level_tax_map = [
+        'domain',
+        'kingdom',
+        'phylum',
+        'class',
+        'order',
+        'family',
+        'genus',
+        'species'
+    ]
+    complete_taxonomy_length = len(level_tax_map)
+    hypo_full_tax_list = [f"NA-{level.capitalize()}" for level in level_tax_map]
+
+    @property
+    def kingdom(self):
+        return self._rank('kingdom')
 
 
 class SeqID:
@@ -351,11 +419,11 @@ class SeqHeader:
 
     header_regex = re.compile(r"^>.*$", re.IGNORECASE)
 
-    def __init__(self, header: str):
+    def __init__(self, header: str, tax_cls: type = Taxonomy):
         if not self.header_regex.match(header):
             raise ValueError(f"Incorrect header format for {header}")
         self.seq_id = SeqID(header)
-        self.taxonomy = Taxonomy(header)
+        self.taxonomy = tax_cls(header)
         self.orig_header = header
 
     @property
@@ -383,8 +451,8 @@ class Sequence:
     # NOTE in some SILVA entries there are 'K' 'M', and 'N' characters in the sequence
     seq_content_regex = re.compile(r"^[A-Z]+$", re.IGNORECASE)
 
-    def __init__(self, header: str, sequence: str):
-        self.header = SeqHeader(header)
+    def __init__(self, header: str, sequence: str, tax_cls: type = Taxonomy):
+        self.header = SeqHeader(header, tax_cls)
         self.sequence = sequence
         if not self.is_sequence_correct():
             raise ValueError(f"Incorrect sequence format for \n{self.header}\n{self.sequence}\n")
@@ -420,16 +488,15 @@ class SequenceCluster:
     __sequences: List[Sequence] = []
     homogenous_tax_group: bool = True
     homogeneity_level: str = 'species'
-    tax_levels: List[str] = [
-        'kingdom',
-        'phylum',
-        'class',
-        'order',
-        'family',
-        'genus',
-        'species'
-        # 'ZOTU'
-    ]
+
+    @property
+    def tax_cls(self) -> type:
+        """The taxonomy class (7 or 8 ranks) of the sequences in the group."""
+        return type(self.sequences[0].header.taxonomy) if self.sequences else Taxonomy
+
+    @property
+    def tax_levels(self) -> List[str]:
+        return self.tax_cls.level_tax_map
 
     def __init__(
             self,
@@ -500,13 +567,13 @@ class SequenceCluster:
             taxs_list = [
                 seq.header.taxonomy.get_tax_upto(tax_level, only_knowns=True, ret_type='str')
                 # if tax_level='Bacteria' and is unknown, we get ''
-                for seq in self.sequences if seq.header.taxonomy.is_known_upto('kingdom')
+                for seq in self.sequences if seq.header.taxonomy.is_known_upto('domain')
             ]
             if len(set(taxs_list)) == 1:
                 common_ancestor = taxs_list[0]
             else:
                 break
-        return Taxonomy('tax=' + common_ancestor)
+        return self.tax_cls('tax=' + common_ancestor)
 
     @property
     def tax(self) -> Taxonomy:
@@ -514,7 +581,7 @@ class SequenceCluster:
             self.sequences,
             upto_level=self.homogeneity_level
         )
-        tax_ = Taxonomy('tax=')
+        tax_ = self.tax_cls('tax=')
         if len(self.sequences) == 0:
             return tax_
         if is_homogenous_group:
@@ -701,18 +768,18 @@ class PhylumCluster(SequenceCluster):
         )
 
 
-class KingdomCluster(SequenceCluster):
+class DomainCluster(SequenceCluster):
 
     def __init__(self, sequences: List[Sequence], centroid: Sequence = None):
-        if not self.is_homogenous_group(sequences, upto_level='kingdom'):
+        if not self.is_homogenous_group(sequences, upto_level='domain'):
             raise ValueError(
-                "All sequences should have the same taxonomy up to genus level."
+                "All sequences should have the same taxonomy up to domain level."
             )
         super().__init__(
             sequences,
             centroid,
             force_homogeneity=True,
-            homogeneity_level='kingdom'
+            homogeneity_level='domain'
         )
 
 
@@ -722,8 +789,10 @@ class FastaFile:
     # some methods return inconsistent results (espesially filtering methods). We rely for now
     # on the fact that SeqHeaders are unique in the fasta file.
 
-    def __init__(self, fasta_file_path: pl.Path):
-        self.fasta_file_path = fasta_file_path.absolute()
+    def __init__(self, fasta_file_path: pl.Path, tax_cls: type = Taxonomy):
+        self.fasta_file_path = pl.Path(fasta_file_path).absolute()
+        # Taxonomy (7 ranks) or Taxonomy8 (8 ranks, SILVA >= 144)
+        self.tax_cls = tax_cls
 
     def get_hash_table(self) -> Dict[int, str]:
         # NOTE suprisingly, this does not help reduce memory footprint
@@ -737,7 +806,7 @@ class FastaFile:
             while curr_line:
                 if curr_line.startswith('>'):
                     if seq_str:
-                        seq_obj = Sequence(seq_header, seq_str)
+                        seq_obj = Sequence(seq_header, seq_str, self.tax_cls)
                         seq_obj_hash = hash(seq_obj)
                         hash_table[seq_obj_hash] = seq_obj.header
                         seq_str = ''
@@ -747,7 +816,7 @@ class FastaFile:
                     seq_str += curr_line
                 curr_line = fasta.readline().strip()
             if seq_str:
-                seq_obj = Sequence(seq_header, seq_str)
+                seq_obj = Sequence(seq_header, seq_str, self.tax_cls)
                 seq_obj_hash = hash(seq_obj)
                 hash_table[seq_obj_hash] = seq_obj.header
         return hash_table
@@ -758,7 +827,7 @@ class FastaFile:
             curr_line = fasta.readline().strip()
             while curr_line:
                 if curr_line.startswith('>'):
-                    headers.append(SeqHeader(curr_line))
+                    headers.append(SeqHeader(curr_line, self.tax_cls))
                 curr_line = fasta.readline().strip()
         return headers
 
@@ -774,7 +843,7 @@ class FastaFile:
             while curr_line:
                 if curr_line.startswith('>'):
                     if seq_str:
-                        seq_obj = Sequence(seq_header, seq_str)
+                        seq_obj = Sequence(seq_header, seq_str, self.tax_cls)
                         sequences.append(seq_obj)
                         seq_str = ''
                     seq_header = curr_line
@@ -782,7 +851,7 @@ class FastaFile:
                     seq_str += curr_line
                 curr_line = fasta.readline().strip()
             if seq_str:
-                seq_obj = Sequence(seq_header, seq_str)
+                seq_obj = Sequence(seq_header, seq_str, self.tax_cls)
                 sequences.append(seq_obj)
         return sequences
 
@@ -798,7 +867,7 @@ class FastaFile:
             while curr_line:
                 if curr_line.startswith('>'):
                     if seq_str:
-                        seq_obj = Sequence(seq_header, seq_str)
+                        seq_obj = Sequence(seq_header, seq_str, self.tax_cls)
                         seq_obj_hash = hash(seq_obj)
                         if seq_obj_hash in hash_list:
                             sequences.append(seq_obj)
@@ -808,7 +877,7 @@ class FastaFile:
                     seq_str += curr_line
                 curr_line = fasta.readline().strip()
             if seq_str:
-                seq_obj = Sequence(seq_header, seq_str)
+                seq_obj = Sequence(seq_header, seq_str, self.tax_cls)
                 seq_obj_hash = hash(seq_obj)
                 if seq_obj_hash in hash_list:
                     sequences.append(seq_obj)
@@ -836,7 +905,7 @@ class FastaFile:
             while curr_line:
                 if curr_line.startswith('>'):
                     if seq_str:
-                        seq_obj = Sequence(seq_header, seq_str)
+                        seq_obj = Sequence(seq_header, seq_str, self.tax_cls)
                         if str(seq_obj.header.seq_id) in seq_ids_list:
                             output_list.append(seq_obj)
                         seq_str = ''
@@ -845,7 +914,7 @@ class FastaFile:
                     seq_str += curr_line
                 curr_line = fasta_fio.readline().strip()
             if seq_str:
-                seq_obj = Sequence(seq_header, seq_str)
+                seq_obj = Sequence(seq_header, seq_str, self.tax_cls)
                 if str(seq_obj.header.seq_id) in seq_ids_list:
                     output_list.append(seq_obj)
 
@@ -908,7 +977,7 @@ class TaxedFastaFile(FastaFile):
             while curr_line:
                 if curr_line.startswith('>'):
                     if seq_str:
-                        seq_obj = Sequence(seq_header, seq_str)
+                        seq_obj = Sequence(seq_header, seq_str, self.tax_cls)
                         if seq_obj.header.taxonomy == taxonomy:
                             sequences.append(seq_obj)
                         seq_str = ''
@@ -917,7 +986,7 @@ class TaxedFastaFile(FastaFile):
                     seq_str += curr_line
                 curr_line = fasta.readline().strip()
             if seq_str:
-                seq_obj = Sequence(seq_header, seq_str)
+                seq_obj = Sequence(seq_header, seq_str, self.tax_cls)
                 if seq_obj.header.taxonomy == taxonomy:
                     sequences.append(seq_obj)
         return sequences
@@ -931,7 +1000,7 @@ class TaxedFastaFile(FastaFile):
             while curr_line:
                 if curr_line.startswith('>'):
                     if seq_str:
-                        seq_obj = Sequence(seq_header, seq_str)
+                        seq_obj = Sequence(seq_header, seq_str, self.tax_cls)
                         seq_list = tax_seq_map[seq_obj.header.taxonomy]
                         seq_list.append(seq_obj)
                         tax_seq_map[seq_obj.header.taxonomy] = seq_list
@@ -941,7 +1010,7 @@ class TaxedFastaFile(FastaFile):
                     seq_str += curr_line
                 curr_line = fasta.readline().strip()
             if seq_str:
-                seq_obj = Sequence(seq_header, seq_str)
+                seq_obj = Sequence(seq_header, seq_str, self.tax_cls)
                 seq_list = tax_seq_map[seq_obj.header.taxonomy]
                 seq_list.append(seq_obj)
                 tax_seq_map[seq_obj.header.taxonomy] = seq_list
@@ -959,8 +1028,7 @@ class TaxedFastaFile(FastaFile):
         for tax in taxs:
             if tax.last_known_level == level:
                 tax_list.append(tax)
-        sorted(tax_list, key=lambda x: x.tax_str)
-        return tax_list
+        return sorted(tax_list, key=lambda x: x.tax_str.lower())
 
     def write_seqs_last_known_at(self, level: str, dest_fasta_path: pl.Path, mode: str = 'w'):
         """
@@ -990,16 +1058,14 @@ class TaxedFastaFile(FastaFile):
 
         :return: List[Tuple[str, str]]
         """
-        taxs = self.tax_obj_set
+        # every taxonomy, not tax_obj_set: in output files, lineages that differ only after an
+        # unknown rank (e.g. ';NA-Phylum;...;FOTU1' vs ';NA-Phylum;...;FOTU2') compare equal
         map_list = []
-        for tax in taxs:
-            if tax.is_known_upto(child_level):
-                parent_tax = tax.get_level(parent_level)
-                child_tax = tax.get_level(child_level)
-                map_list.append((parent_tax, child_tax))
-        sorted(map_list, key=lambda x: x[0])
-
-        return list(set(map_list))
+        for tax in self.tax_obj_list:
+            child_tax = tax.full_level(child_level)
+            if child_tax:
+                map_list.append((tax.full_level(parent_level), child_tax))
+        return sorted(set(map_list), key=lambda pair: (id_sort_key(pair[0]), id_sort_key(pair[1])))
 
     def filter_seq_by_level_value(self, level: str, value: str) -> List[Sequence]:
         """
@@ -1030,7 +1096,7 @@ class TaxedFastaFile(FastaFile):
             while curr_line:
                 if curr_line.startswith('>'):
                     if seq_str:
-                        seq_obj = Sequence(seq_header, seq_str)
+                        seq_obj = Sequence(seq_header, seq_str, self.tax_cls)
                         seq_id_tax_map[seq_obj.header.seq_id] = seq_obj.header.taxonomy
                         seq_str = ''
                     seq_header = curr_line
@@ -1038,7 +1104,7 @@ class TaxedFastaFile(FastaFile):
                     seq_str += curr_line
                 curr_line = fasta.readline().strip()
             if seq_str:
-                seq_obj = Sequence(seq_header, seq_str)
+                seq_obj = Sequence(seq_header, seq_str, self.tax_cls)
                 seq_id_tax_map[seq_obj.header.seq_id] = seq_obj.header.taxonomy
         return seq_id_tax_map
 
@@ -1187,33 +1253,26 @@ class ZOTUTable:
     def collapse_zotu_groups(self, zotu_group: List[str]) -> Tuple[str, List[int], str]:
         """
         It combines the counts of the given zotus and returns the combined counts.
+        The centroid (main zOTU) is the one with the most reads; ties go to the
+        lowest zOTU ID (see id_sort_key).
         """
-        init_counts = [0 for _ in range(len(self.sample_ids))]
-        group_tax = ''
-        centroid = ''
-        centroid_counts = init_counts
-        group_counts = init_counts
+        group_counts = [0 for _ in range(len(self.sample_ids))]
         for zotu in zotu_group:
-            otu_counts = self.get_zotu_counts(zotu)
-            is_centroid = sum(otu_counts) >= sum(centroid_counts)
-            group_counts = [sum(x) for x in zip(group_counts, otu_counts)]
-            if is_centroid:
-                group_tax = self.get_zotu_tax(zotu)
-                centroid = zotu
-                centroid_counts = otu_counts
+            group_counts = [sum(x) for x in zip(group_counts, self.get_zotu_counts(zotu))]
+        centroid = min(zotu_group, key=self.abundance_key) if zotu_group else ''
+        group_tax = self.get_zotu_tax(centroid) if centroid else ''
         return centroid, group_counts, group_tax
 
+    def abundance_key(self, zotu_id: str) -> tuple:
+        """Sort key: most reads first, ties by the zOTU ID."""
+        return -sum(self.get_zotu_counts(zotu_id)), id_sort_key(zotu_id)
+
     def sort_zotus_by_abundance(self, zotu_ids: list = None, reverse: bool = True) -> List[str]:
+        """Most reads first (reverse=True) or last; ties are ordered by zOTU ID."""
         if not zotu_ids:
             zotu_ids = self.zotus_ids
-        zotu_counts = [sum(self.get_zotu_counts(zotu)) for zotu in zotu_ids]
-        zotu_count_zip = list(zip(zotu_ids, zotu_counts))
-        sorted(
-            zotu_count_zip,
-            key=lambda x: x[1],
-            reverse=reverse
-        )
-        return [zotu for zotu, _ in zotu_count_zip]
+        ordered = sorted(zotu_ids, key=self.abundance_key)
+        return ordered if reverse else ordered[::-1]
 
     def total_count(self, zotu_ids: list = None) -> int:
         # We drop the taxonomy column. It could be at any position
@@ -1229,10 +1288,12 @@ class ZOTUTable:
             self,
             zotu_tax_map: List[Tuple[str, str]] = [],
             dest_file: pl.Path = None,
+            tax_cls: type = Taxonomy,
             ) -> Tuple[pd.DataFrame, pl.Path]:
         """
         It updates the taxonomy of the zOTUs in the zotu table.
-        :param zotu_tax_map: List of tuples with (taxonomy, zotu_id)
+        :param zotu_tax_map: List of tuples with (zotu_id, taxonomy)
+        :param tax_cls: Taxonomy (7 ranks) or Taxonomy8 (8 ranks)
         :return: pd.DataFrame with updated taxonomy
         """
         table_copy = self.table_df.copy()
@@ -1245,17 +1306,14 @@ class ZOTUTable:
         was_in_map = []
         for zotu_table_row in table_copy.itertuples():
             zotu_id = zotu_table_row.Index
-            # if the zotu already have a taxonomy, we take it as default
-            zotu_tax = Taxonomy('tax=' + table_copy.loc[zotu_id, 'Taxonomy'])
             for tax_pair in zotu_tax_map:
                 if tax_pair[0] == zotu_id:
                     was_in_map.append(zotu_id)
-                    zotu_tax = Taxonomy("tax=" + str(tax_pair[1]))
+                    zotu_tax = tax_cls("tax=" + str(tax_pair[1]))
                     table_copy.at[zotu_id, table_copy.columns[tax_col_ind]] = zotu_tax.full_tax
                     break
-        # only keeping the zotus that were in the map
-        if zotu_tax_map and len(was_in_map) > 0:
-            updated_filterd_table = table_copy.loc[was_in_map]
+        # only keeping the zotus that were in the map (none when, e.g., no bacteria were found)
+        updated_filterd_table = table_copy.loc[was_in_map]
 
         if isinstance(dest_file, str):
             dest_file = pl.Path(dest_file).resolve()
@@ -1354,9 +1412,10 @@ class TICUClust:
             str(cluster_threshold),
             "--strand",
             "both",
+            "--fasta_width",
+            "0",
         ]
         system_sub(cmd_to_call, force_log=False, quiet=True)
-        onelinefasta(centroids_file)
         centroid_cluster_dict = self.parse_uc_file(str(uc_file), cut_tax=cut_tax)
         return input_fasta_path, centroid_cluster_dict
 
@@ -1433,7 +1492,8 @@ class TICUClust:
             cluster_threshold,
             cut_tax=True
         )
-        input_fasta = TaxedFastaFile(input_fasta_path)
+        tax_cls = type(sequences[0].header.taxonomy) if sequences else Taxonomy
+        input_fasta = TaxedFastaFile(input_fasta_path, tax_cls)
         for _, seqs_id in cent_clust_dict.items():
             # First element in the seqs_id is the centroid
             seqs_to_get = [str(SeqHeader(seq_id).seq_id) for seq_id in seqs_id]
@@ -1460,6 +1520,8 @@ class TICUClust:
                 str(to_sort_path),
                 "--output",  # vsearch equivalent of usearch --fastaout
                 str(sorted_fasta_file),
+                "--fasta_width",
+                "0",
             ]
             system_sub(cmd_to_call_list, force_log=False, quiet=True)
         elif by == 'length':
@@ -1469,19 +1531,68 @@ class TICUClust:
                 str(to_sort_path),
                 "--output",  # vsearch equivalent of usearch --fastaout
                 str(sorted_fasta_file),
+                "--fasta_width",
+                "0",
             ]
             system_sub(cmd_to_call_list, force_log=False, quiet=True)
         else:
             raise ValueError("Sorting should be by either 'size' or 'length'")
-        onelinefasta(sorted_fasta_file)
         return sorted_fasta_file
+
+    def search_best_hits(
+            self,
+            queries: List[Sequence],
+            references: List[Sequence],
+            identity: float) -> Dict[str, List[Tuple[str, float]]]:
+        """
+        Compares every query with every reference (vsearch --usearch_global, no
+        heuristic cut-off) and returns, per query ID, all references with at least
+        `identity` as (reference ID, % identity). Queries without such a hit are absent.
+        """
+        run_dir = pl.Path(tempfile.mkdtemp(dir=self.uclust_work_dir))
+        try:
+            query_fasta = run_dir / "queries.fasta"
+            reference_fasta = run_dir / "references.fasta"
+            hits_file = run_dir / "hits.tsv"
+            for fasta_path, seqs in ((query_fasta, queries), (reference_fasta, references)):
+                with open(fasta_path, 'w', encoding='utf-8') as fasta:
+                    for seq in seqs:
+                        fasta.write(f">{seq.header.seq_id}\n{seq.sequence}\n")
+            system_sub(
+                [
+                    str(self.vsearch_bin),
+                    "--usearch_global", str(query_fasta),
+                    "--db", str(reference_fasta),
+                    "--id", str(identity),
+                    "--strand", "both",
+                    "--maxaccepts", "0",
+                    "--maxrejects", "0",
+                    "--userout", str(hits_file),
+                    "--userfields", "query+target+ids+alnlen+qlo+qhi+ql+tlo+thi+tl",
+                    "--threads", "1",
+                ],
+                force_log=False,
+                quiet=True
+            )
+            hits = defaultdict(list)
+            if hits_file.exists():
+                with open(hits_file, 'r', encoding='utf-8') as hits_fio:
+                    for line in hits_fio:
+                        query, target, *counts = line.rstrip("\n").split("\t")
+                        matches, aln_len, q_lo, q_hi, q_len, t_lo, t_hi, t_len = map(int, counts)
+                        # vsearch's identity (--iddef 2): matching columns / columns without terminal gaps
+                        terminal_gaps = (q_lo - 1) + (q_len - q_hi) + (t_lo - 1) + (t_len - t_hi)
+                        hits[query].append((target, 100.0 * matches / (aln_len - terminal_gaps)))
+            return dict(hits)
+        finally:
+            shutil.rmtree(run_dir, ignore_errors=True)
 
 
 class TICAnalysis:
 
     threads = 1
     default_thresholds = OrderedDict({
-        'kingdom': None,
+        'domain': None,
         'phylum': None,
         'class': None,
         'order': None,
@@ -1494,6 +1605,7 @@ class TICAnalysis:
     default_fotu_gotu_file_name = "Map-FOTU-GOTU.tab"
     default_gotu_sotu_file_name = "Map-GOTU-SOTU.tab"
     default_sotu_zotu_file_name = "Map-SOTU-ZOTU.tab"
+    default_assigned_file_name = "Map-Assigned-By-TIC.tab"
     default_sotu_table_file_name = "SOTUs-Table.tab"
     default_sotu_fasta_file_name = "SOTUs-Seq.fasta"
     default_work_dir_name = "TIC-WD"
@@ -1505,17 +1617,39 @@ class TICAnalysis:
             self,
             taxed_fasta_file_path: pl.Path,
             zotu_table_file: pl.Path = None,
-            logger_obj: Logger = None):
+            logger_obj: Logger = None,
+            silva_144_taxonomy: bool = False,
+            assign_to_known: bool = False,
+            bottom_up: bool = False):
+        """
+        :param silva_144_taxonomy: the tax= values are exactly what SINA/SILVA >= 144 writes,
+            Domain;Kingdom;Phylum;Class;Order;Family;Genus[;Source]. TIClust then works with
+            8 ranks (the Kingdom is part of every lineage) and also writes '-8Levels' files.
+            Leave it off for SILVA 138 and older (7 ranks).
+        :param assign_to_known: before making new FOTUs/GOTUs/SOTUs, give zOTUs whose family,
+            genus or species is unknown the name of a similar enough known taxon of the same
+            lineage (see assign_known).
+        :param bottom_up: cluster from species up to family instead of from family down to
+            species (see cluster_bottom_up).
+        """
         if isinstance(logger_obj, Logger):
             global ticlust_logger
             ticlust_logger = logger_obj
-        taxed_fasta_file_path = pl.Path(taxed_fasta_file_path).resolve()
-        self.fasta_file = TaxedFastaFile(taxed_fasta_file_path)
+        self.tax_cls = Taxonomy8 if silva_144_taxonomy else Taxonomy
+        self.assign_to_known = assign_to_known
+        self.bottom_up = bottom_up
+        self.input_fasta_path = pl.Path(taxed_fasta_file_path).resolve()
+        self.fasta_file = TaxedFastaFile(self.input_fasta_path, self.tax_cls)
+        seq_ids = self.fasta_file.get_seq_ids()
+        duplicates = sorted({seq_id for seq_id in seq_ids if seq_ids.count(seq_id) > 1}, key=id_sort_key) \
+            if len(set(seq_ids)) != len(seq_ids) else []
+        if duplicates:
+            raise ValueError(f"Sequence IDs must be unique; repeated: {', '.join(duplicates[:10])}")
         self.zotu_table_file = pl.Path(zotu_table_file).resolve() if zotu_table_file else None
         self.zotu_table: ZOTUTable = ZOTUTable(self.zotu_table_file) if zotu_table_file else None
         if self.zotu_table and not self.table_fasta_ids_match:
             raise ValueError("Sequence IDs in zOTU table and the fasta file do not match.")
-        self.tic_wd = self.fasta_file.fasta_file_path.parent / self.default_work_dir_name
+        self.tic_wd = self.input_fasta_path.parent / self.default_work_dir_name
         if self.tic_wd.exists():
             ticlust_logger.warning(
                 "TIC work directory already exists. Running TIC overwrites it."
@@ -1531,6 +1665,7 @@ class TICAnalysis:
         self.fotu_gotu_file_path = self.tic_wd / self.default_fotu_gotu_file_name
         self.gotu_sotu_file_path = self.tic_wd / self.default_gotu_sotu_file_name
         self.sotu_zotu_file_path = self.tic_wd / self.default_sotu_zotu_file_name
+        self.assigned_file_path = self.tic_wd / self.default_assigned_file_name
         self.tic_output_fasta_path = self.tic_wd / self.default_output_fasta_name
         self.zotu_table_bact_file = self.tic_wd / self.default_zotu_table_bact_file_name
         self.zotu_table_full_tax_file = self.tic_wd / self.default_zotu_table_full_tax
@@ -1545,43 +1680,143 @@ class TICAnalysis:
             zotu_table_full_tax_file = zotu_table_file_stem + "_All-FullTaxonomy.tab"
             self.zotu_table_full_tax_file = self.tic_wd / zotu_table_full_tax_file
 
+        # SILVA >= 144: read the taxonomy from a copy without the 'source' entry. It lives
+        # outside TIC-WD so it never ends up among the results; cleanup() removes it.
+        self._input_copy_dir = None
+        if silva_144_taxonomy:
+            self._input_copy_dir = pl.Path(tempfile.mkdtemp(prefix="ticlust-input-"))
+            self.fasta_file = self._drop_silva_source(self._input_copy_dir / self.input_fasta_path.name)
+        input_taxonomies = self.fasta_file.tax_obj_list
+        self._check_input_taxonomy(input_taxonomies)
+        self.id_offsets = self._existing_id_offsets(input_taxonomies)
+
         # creating the lists
         self.fotu_gotu_list: List[Tuple[str, str]] = []
         self.gotu_sotu_list: List[Tuple[str, str]] = []
         self.sotu_zotu_list: List[Tuple[str, str]] = []
+        # zOTUs that assign_known gave a known name: (zOTU, rank, name, best hit, % identity)
+        self.assigned_records: List[Tuple[str, str, str, str, float]] = []
         # setting the default thresholds
         self.cluster_thresholds = self.default_thresholds.copy()
 
+    def _drop_silva_source(self, copy_path: pl.Path) -> TaxedFastaFile:
+        """
+        SILVA >= 144 writes Domain;Kingdom;Phylum;Class;Order;Family;Genus and then a 'source'
+        entry (e.g. 'metagenome'), which is not a rank. Writes a copy of the input with only
+        the first 7 entries; the species place stays empty for TIClust to fill.
+        """
+        kept_entries = len(Taxonomy8.level_tax_map) - 1  # domain .. genus
+        with open(self.input_fasta_path, 'r', encoding='utf-8') as in_fio, \
+                open(copy_path, 'w', encoding='utf-8') as out_fio:
+            for line in in_fio:
+                match = Taxonomy8.tax_regex.search(line.rstrip("\n")) if line.startswith(">") else None
+                if match:
+                    entries = match.group('tax').rstrip(';').split(';')[:kept_entries]
+                    header = line.rstrip("\n")
+                    line = header[:match.start('tax')] + ';'.join(entries) + "\n"
+                out_fio.write(line)
+        return TaxedFastaFile(copy_path, Taxonomy8)
+
+    def _check_input_taxonomy(self, taxonomies: List[Taxonomy]) -> None:
+        """Warns (never stops) when the input doesn't look like the chosen rank scheme."""
+        raw_ranks = [tax.orig_tax.split(';') for tax in taxonomies if tax.orig_tax]
+        looks_silva_144 = any(
+            len(ranks) > 1 and SILVA_KINGDOM_REGEX.match(ranks[1].strip()) for ranks in raw_ranks
+        )
+        if self.tax_cls is Taxonomy and looks_silva_144:
+            ticlust_logger.warning(
+                "The input looks like SILVA >= 144 taxonomy (a 2nd rank ending in '-ati'). "
+                "If it is, pass silva_144_taxonomy=True (--silva-144); otherwise every rank "
+                "is read one place too low."
+            )
+        if self.tax_cls is Taxonomy8:
+            if not looks_silva_144:
+                ticlust_logger.warning(
+                    "silva_144_taxonomy=True, but no SILVA >= 144 Kingdom (a 2nd rank ending "
+                    "in '-ati') was found in the input."
+                )
+            gaps = sum(
+                1 for ranks in raw_ranks
+                if len(ranks) > 2 and self.tax_cls.is_valid_name(ranks[0].strip())
+                and not self.tax_cls.is_valid_name(ranks[1].strip())
+                and self.tax_cls.is_valid_name(ranks[2].strip())
+            )
+            if gaps:
+                ticlust_logger.warning(
+                    "%d sequences have a known phylum but no Kingdom; they are treated as "
+                    "known only to Domain.", gaps
+                )
+
+    def _existing_id_offsets(self, taxonomies: List[Taxonomy]) -> Dict[str, int]:
+        """
+        For family, genus and species: the highest number among input names that look like
+        TIClust's own (e.g. a genus called 'GOTU12'). New numbers start after them.
+        """
+        offsets = {}
+        for level, prefix in MADE_UP_PREFIX.items():
+            numbers = []
+            for tax in taxonomies:
+                match = re.fullmatch(prefix + r"(\d+)", tax.get_level(level), re.IGNORECASE)
+                if match:
+                    numbers.append(int(match.group(1)))
+            offsets[level] = max(numbers, default=0)
+            if numbers:
+                ticlust_logger.warning(
+                    "The input already contains %s names like %s (up to %s%d). They are kept "
+                    "as real names, and new %ss are numbered after them.",
+                    level, prefix + "<n>", prefix, offsets[level], prefix
+                )
+        return offsets
+
     def filter_tax_set_at_last_known_level(self, level: str) -> List[Taxonomy]:
-        this_level_known_tax = self.fasta_file.filter_tax_set_at_last_known_level(level)
-        this_level_known_tax = [
-            tax for tax in this_level_known_tax
-            if tax.kingdom == 'Bacteria'
+        return [
+            tax for tax in self.fasta_file.filter_tax_set_at_last_known_level(level)
+            if tax.domain == 'Bacteria'
         ]
-        this_level_known_tax = list(set(this_level_known_tax))
-        return this_level_known_tax
+
+    def _check_thresholds(self) -> None:
+        thr = self.cluster_thresholds
+        if not thr['species'] >= thr['genus'] >= thr['family']:
+            raise ValueError(
+                "Clustering thresholds must not get looser at lower ranks "
+                f"(species >= genus >= family); got species {thr['species']}, "
+                f"genus {thr['genus']}, family {thr['family']}."
+            )
 
     def run(
             self,
-            threads: int = int(cpu_count() * 0.75),
+            threads: int = DEFAULT_THREADS,
             cluster_thresholds_d: Dict[str, float] = None,
-            logger_obj: Logger = None) -> None:
-        self.threads = threads
+            logger_obj: Logger = None) -> pl.Path:
+        self.threads = max(1, int(threads))
         if cluster_thresholds_d:
             self.cluster_thresholds.update(cluster_thresholds_d)
+        self._check_thresholds()
         ticlust_logger.debug(
             "Running TIC with the following thresholds: %s",
             self.cluster_thresholds
         )
+        self.assigned_records = []
         all_known_order_fasta_path = self.fill_upto_order()
-        all_known_family_fasta_path = self.complete_family_level(all_known_order_fasta_path)
-        all_known_genus_fasta_path = self.complete_genus_level(all_known_family_fasta_path)
-        all_known_species_fasta_path = self.complete_species_level(all_known_genus_fasta_path)
-        # self.tic_output_fasta = TaxedFastaFile(all_known_species_fasta_path)
+        intermediate_files = [all_known_order_fasta_path]
+        if self.assign_to_known:
+            all_known_order_fasta_path = self.assign_known(all_known_order_fasta_path)
+            intermediate_files.append(all_known_order_fasta_path)
+        if self.bottom_up:
+            all_known_species_fasta_path = self.cluster_bottom_up(all_known_order_fasta_path)
+        else:
+            all_known_family_fasta_path = self.complete_family_level(all_known_order_fasta_path)
+            all_known_genus_fasta_path = self.complete_genus_level(all_known_family_fasta_path)
+            intermediate_files += [all_known_family_fasta_path, all_known_genus_fasta_path]
+            all_known_species_fasta_path = self.complete_species_level(all_known_genus_fasta_path)
         # completing maps
-        self.write_fotu_gotu_map_to_file(all_known_genus_fasta_path)
-        self.write_gotu_sotu_map_to_file(all_known_species_fasta_path)
+        self.fotu_gotu_list = self.get_fotu_gotu_map(all_known_species_fasta_path, self.tax_cls)
+        self.sotu_zotu_list = self.get_sotu_zotu_map(all_known_species_fasta_path, tax_cls=self.tax_cls)
+        self.write_fotu_gotu_map_to_file(all_known_species_fasta_path)
+        self.gotu_sotu_list = self.write_gotu_sotu_map_to_file(all_known_species_fasta_path)
         self.write_sotu_zotu_map_to_file(all_known_species_fasta_path)
+        if self.assign_to_known:
+            self.write_assigned_map_to_file()
         # writing non-bacteria sequences to the output fasta
         self.append_non_bacteria_seqs(self.non_bact_fasta_path)
         # writing the sotu table to file. Also SOTU to ZOTU map
@@ -1596,34 +1831,56 @@ class TICAnalysis:
             # writing the sotu fasta to file
             self.extract_sotu_fasta_file(all_known_species_fasta_path)
         # deleting the intermediate files
-        all_known_order_fasta_path.unlink()
-        all_known_family_fasta_path.unlink()
-        all_known_genus_fasta_path.unlink()
+        for intermediate_file in intermediate_files:
+            intermediate_file.unlink(missing_ok=True)
+        self.finalize_outputs()
         # log the output fasta file path
         ticlust_logger.info("Output fasta wrote to %s", all_known_species_fasta_path)
 
         shutil.rmtree(self.uclust_wd, ignore_errors=True)
         return all_known_species_fasta_path
 
-    def grow_taxonomy(
-            self,
-            tax_to_complete: Taxonomy,
-            input_fasta: pl.Path,
-            cluster_threshold: float = 0.987) -> List[SequenceCluster]:
-        input_fasta = TaxedFastaFile(pl.Path(input_fasta).absolute().resolve())
-        uclust_obj = TICUClust(uclust_work_pd=self.uclust_wd)
-        homo_level = tax_to_complete.last_known_level
-        tax_seqs = input_fasta.filter_seq_by_tax(tax_to_complete)
-        sequence_cluster = SequenceCluster(
-            tax_seqs,
-            homogeneity_level=homo_level
-        )
+    def _cluster_seqs(self, seqs: List[Sequence], threshold: float) -> List[List[Sequence]]:
+        """
+        Clusters the given sequences with vsearch. Returns the clusters as lists of the given
+        Sequence objects, in input order. A sequence vsearch leaves out (shorter than 32 nt)
+        becomes a cluster of its own instead of being lost.
+        """
+        if not seqs:
+            return []
+        uclust = TICUClust(uclust_work_pd=self.uclust_wd)
+        input_fasta_path, centroid_members = uclust.run_uclust(seqs, threshold, cut_tax=True)
+        shutil.rmtree(input_fasta_path.parent, ignore_errors=True)
+        position = {seq.header.seq_id.id_str: ind for ind, seq in enumerate(seqs)}
+        clusters = []
+        clustered = set()
+        for members in centroid_members.values():
+            inds = sorted(position[SeqID(member).id_str] for member in members)
+            clusters.append([seqs[ind] for ind in inds])
+            clustered.update(inds)
+        left_out = [ind for ind in range(len(seqs)) if ind not in clustered]
+        if left_out:
+            ticlust_logger.warning(
+                "vsearch left out %d sequences (shorter than 32 nt?); each gets a cluster of its own.",
+                len(left_out)
+            )
+            clusters.extend([seqs[ind]] for ind in left_out)
+        return clusters
 
-        sub_clusters_list = uclust_obj.get_sequences_clusters(
-            list(sequence_cluster),
-            cluster_threshold
+    def _name_clusters(self, clusters: List[List[Sequence]], level: str) -> None:
+        """
+        Gives the clusters TIClust made at `level` running numbers (e.g. FOTU1, FOTU2, ...),
+        ordered by the lowest zOTU ID each contains, after any such names in the input.
+        The numbers depend only on which zOTUs are clustered together.
+        """
+        prefix = MADE_UP_PREFIX[level]
+        ordered = sorted(
+            clusters,
+            key=lambda cluster: min(id_sort_key(seq.header.seq_id.id_str) for seq in cluster)
         )
-        return sub_clusters_list
+        for number, cluster in enumerate(ordered, start=self.id_offsets[level] + 1):
+            for seq in cluster:
+                seq.header.taxonomy.set_level(level, f"{prefix}{number}")
 
     def __get_fasta_file(self, file_stem_name: str, make_unique: bool = True) -> TaxedFastaFile:
         # Add some random parts to file_stem_name so that it does not overwrite other file
@@ -1634,7 +1891,7 @@ class TICAnalysis:
         if target_fasta_file_path.exists():
             target_fasta_file_path.unlink()
         target_fasta_file_path.touch()
-        target_fasta_file_obj = TaxedFastaFile(target_fasta_file_path)
+        target_fasta_file_obj = TaxedFastaFile(target_fasta_file_path, self.tax_cls)
         return target_fasta_file_obj
 
     @property
@@ -1648,280 +1905,317 @@ class TICAnalysis:
         return False
 
     def filter_bac_seq_last_kown_at(self, level: str, flatten: bool = False) -> List[Sequence]:
-        last_known_ = self.filter_tax_set_at_last_known_level(level)
-        last_known_bac = [
-            tax for tax in last_known_
-            if tax.kingdom == 'Bacteria'
+        seqs = [
+            self.fasta_file.filter_seq_by_tax(tax)
+            for tax in self.filter_tax_set_at_last_known_level(level)
         ]
-        last_known_bac = list(set(last_known_bac))
-        seqs = []
-        for tax in last_known_bac:
-            seqs.append(self.fasta_file.filter_seq_by_tax(tax))
         seqs = [seq_list for seq_list in seqs if seq_list]
         if flatten:
             seqs = [seq for seq_list in seqs for seq in seq_list]
         return seqs
 
+    def _group_by_lineage(
+            self,
+            fasta_path: pl.Path,
+            in_group) -> Tuple[Dict[str, List[Sequence]], List[Sequence]]:
+        """
+        Reads a FASTA file once. Sequences for which in_group(taxonomy) is true are grouped
+        by their lineage (case-insensitive); all others are returned unchanged. Groups and
+        sequences inside a group keep the file order.
+        """
+        groups = defaultdict(list)
+        others = []
+        for seq in TaxedFastaFile(fasta_path, self.tax_cls).get_sequences():
+            tax = seq.header.taxonomy
+            if in_group(tax):
+                groups[tax.tax_str.lower()].append(seq)
+            else:
+                others.append(seq)
+        return groups, others
+
     def fill_upto_order(self) -> pl.Path:
         """
-        It completes the taxonomy upto order level for the sequences known upto kingdom level.
-        NOTE: returned fasta file will have all the bacterial sequences filled upto order level
+        Writes all bacterial sequences into one file. In sequences not known down to order,
+        every unknown rank down to order is filled in as 'NA_<rank>__<last known name>'
+        (e.g. NA_phylum__Bacteria, or NA_phylum__Bacillati with 8 ranks). Sequences known
+        to order or deeper are copied unchanged.
         """
-        last_known_kingdoms = self.filter_bac_seq_last_kown_at('kingdom')
-        clusters_to_fill = []
-        for known_king_seq in last_known_kingdoms:
-            seq_cluster = KingdomCluster(
-                known_king_seq
-            )
-            kingdom_ = seq_cluster.centroid.header.taxonomy.kingdom
-            seq_cluster.set_level('phylum', 'NA_phylum__' + kingdom_)
-            seq_cluster.set_level('class', 'NA_class__' + kingdom_)
-            seq_cluster.set_level('order', 'NA_order__' + kingdom_)
-            clusters_to_fill.append(seq_cluster)
-
-        last_known_pyl_bacteria = self.filter_bac_seq_last_kown_at('phylum')
-        for known_phyl_seq in last_known_pyl_bacteria:
-            seq_cluster = PhylumCluster(
-                known_phyl_seq
-            )
-            phylum_ = seq_cluster.centroid.header.taxonomy.phylum
-            seq_cluster.set_level('class', 'NA_class__' + phylum_)
-            seq_cluster.set_level('order', 'NA_order__' + phylum_)
-            clusters_to_fill.append(seq_cluster)
-
-        last_known_class_bacteria = self.filter_bac_seq_last_kown_at('class')
-        for known_class_seq in last_known_class_bacteria:
-            seq_cluster = ClassCluster(
-                known_class_seq
-            )
-            class_ = seq_cluster.centroid.header.taxonomy.class_
-            seq_cluster.set_level('order', 'NA_order__' + class_)
-            clusters_to_fill.append(seq_cluster)
-
-        all_knwon_order_fasta = self.__get_fasta_file("All-Known-Order")
-        seq_list_to_write = [
-            seq_ for seq_cluster in clusters_to_fill for seq_ in seq_cluster
-        ]
-        all_knwon_order_fasta.write_to_fasta_file(sequences=seq_list_to_write, mode='a')
-        # we append all originally known sequences upto order level to the output fasta
-        last_known_orders_from_input_fasta = self.filter_bac_seq_last_kown_at('order', flatten=True)
-        all_knwon_order_fasta.write_to_fasta_file(
-            sequences=last_known_orders_from_input_fasta,
-            mode='a'
+        levels = self.tax_cls.level_tax_map
+        order_ind = levels.index('order')
+        groups, _ = self._group_by_lineage(
+            self.fasta_file.fasta_file_path,
+            lambda tax: tax.domain == 'Bacteria'
         )
+        seqs_to_write = []
+        for lineage in sorted(groups):
+            seqs = groups[lineage]
+            last_ind = levels.index(seqs[0].header.taxonomy.last_known_level)
+            parent_name = seqs[0].header.taxonomy.get_level(levels[last_ind])
+            for seq in seqs:
+                if last_ind < order_ind:
+                    # The lineage stops at its first unknown rank. Drop any names after that gap
+                    # (e.g. 'Roseburia' in 'Bacteria;uncultured;...;Roseburia', or the FOTU/GOTU/SOTU
+                    # of a TIClust output file), or set_level would bring them back.
+                    seq.header.taxonomy.full_tax = seq.header.taxonomy.tax_str
+                for level in levels[last_ind + 1:order_ind + 1]:
+                    seq.header.taxonomy.set_level(level, f"NA_{level}__{parent_name}")
+            seqs_to_write += seqs
+        all_known_order_fasta = self.__get_fasta_file("All-Known-Order")
+        all_known_order_fasta.write_to_fasta_file(sequences=seqs_to_write, mode='a')
+        return all_known_order_fasta.fasta_file_path
 
-        return all_knwon_order_fasta.fasta_file_path
+    def _complete_level(self, in_fasta_path: pl.Path, level: str, out_fasta_path: pl.Path) -> pl.Path:
+        """
+        One top-down step: zOTUs whose last known rank is the one above `level` are clustered
+        at the `level` threshold, inside groups with the same lineage (Kingdom included with
+        8 ranks). Each new cluster gets a made-up name (FOTU/GOTU/SOTU). All other sequences
+        are copied unchanged.
+        """
+        levels = self.tax_cls.level_tax_map
+        parent_level = levels[levels.index(level) - 1]
+        groups, carried = self._group_by_lineage(
+            in_fasta_path,
+            lambda tax: tax.last_known_level == parent_level
+        )
+        threshold = self.cluster_thresholds[level]
+        lineages = sorted(groups)
+        with ThreadPoolExecutor(max_workers=self.threads) as executor:
+            results = list(
+                executor.map(lambda lineage: self._cluster_seqs(groups[lineage], threshold), lineages)
+            )
+        clusters = [cluster for group_clusters in results for cluster in group_clusters]
+        self._name_clusters(clusters, level)
+        out_fasta = TaxedFastaFile(out_fasta_path, self.tax_cls)
+        out_fasta.write_to_fasta_file(
+            sequences=[seq for cluster in clusters for seq in cluster] + carried,
+            mode='w'
+        )
+        ticlust_logger.info("Completed %s level for %s groups.", level, len(lineages))
+        return out_fasta.fasta_file_path
 
     def complete_family_level(self, all_known_order_fasta_path: pl.Path) -> pl.Path:
         """
-        It completes the taxonomy upto family level for the sequences known upto order level.
-        NOTE: All the sequences in the input fasta file should be known upto order level and
-        should be from 'Bacteria' kingdom
+        Top-down: zOTUs known to order (family unknown) are clustered into FOTUs.
         """
-        all_known_order_fasta = TaxedFastaFile(all_known_order_fasta_path)
-        # Due to filter_bac_seq_last_kown_at, we are sure that the last known level is 'order'
-        # and all the sequences are from 'Bacteria' kingdom
-        last_known_order_taxs = all_known_order_fasta.filter_tax_set_at_last_known_level('order')
-        # Below is for getting sure that we are working with only bacteria
-        last_known_ord_bacteria = [
-            tax for tax in last_known_order_taxs
-            if tax.kingdom == 'Bacteria'
-        ]
-        args_list = [
-            (tax, all_known_order_fasta.fasta_file_path, self.cluster_thresholds['family'])
-            for tax in last_known_ord_bacteria
-        ]
-        with ThreadPoolExecutor(max_workers=self.threads) as executor:
-            result_clusters = list(
-                executor.map(
-                    lambda args_tup: self.grow_taxonomy(*args_tup),
-                    args_list
-                )
-            )
-            # make sure that each thread is done
-            for _ in result_clusters:
-                pass
-        all_known_family_fasta = self.__get_fasta_file("All-Known-Family")
-        all_known_family_seq_to_write = []
-        for ind, clusters_list in enumerate(result_clusters):
-            ind += 1
-            for inner_ind, cluster in enumerate(clusters_list):
-                inner_ind += 1
-                cluster.set_level('family', 'FOTU' + self.concat_nums(ind, inner_ind))
-                all_known_family_seq_to_write += list(cluster)
-
-        all_known_family_fasta.write_to_fasta_file(
-            sequences=all_known_family_seq_to_write,
-            mode='a'
-        )
-
-        ticlust_logger.info("Completed family level for %s orders.", str(len(result_clusters)))
-        # we append all originally known sequences upto family level to the output fasta
-        last_known_families_from_input_fasta = self.filter_bac_seq_last_kown_at(
-            'family',
-            flatten=True
-        )
-        all_known_family_fasta.write_to_fasta_file(
-            sequences=last_known_families_from_input_fasta,
-            mode='a'
-        )
-
-        return all_known_family_fasta.fasta_file_path
+        out_path = self.__get_fasta_file("All-Known-Family").fasta_file_path
+        return self._complete_level(all_known_order_fasta_path, 'family', out_path)
 
     def complete_genus_level(self, all_known_family_fasta_path: pl.Path) -> pl.Path:
         """
-        It completes the taxonomy upto genus level for the sequences known upto family level.
-        NOTE: All the sequences in the input fasta file should be known upto family level and
-        should be from 'Bacteria' kingdom
+        Top-down: zOTUs known to family (genus unknown) are clustered into GOTUs.
         """
-        all_known_family_fasta = TaxedFastaFile(all_known_family_fasta_path)
-        # Due to filter_bac_seq_last_kown_at, we are sure that the last known level is 'family'
-        # and all the sequences are from 'Bacteria' kingdom
-        last_known_family_taxs = all_known_family_fasta.filter_tax_set_at_last_known_level('family')
-        # Below is for getting sure that we are working with only bacteria
-        last_known_fam_bacteria = [
-            tax for tax in last_known_family_taxs
-            if tax.kingdom == 'Bacteria'
-        ]
-        args_list = [
-            (tax, all_known_family_fasta.fasta_file_path, self.cluster_thresholds['genus'])
-            for tax in last_known_fam_bacteria
-        ]
-        with ThreadPoolExecutor(max_workers=self.threads) as executor:
-            result_clusters = list(
-                executor.map(
-                    lambda args_tup: self.grow_taxonomy(*args_tup),
-                    args_list
-                )
-            )
-            # make sure that each thread is done
-            for _ in result_clusters:
-                pass
-        all_known_genus_fasta = self.__get_fasta_file("All-Known-Genus")
-        all_known_genus_to_write = []
-        for ind, clusters_list in enumerate(result_clusters):
-            ind += 1
-            for inner_ind, cluster in enumerate(clusters_list):
-                inner_ind += 1
-                gotu_id = 'GOTU' + self.concat_nums(ind, inner_ind)
-                cluster.set_level('genus', gotu_id)
-                all_known_genus_to_write += list(cluster)
-        all_known_genus_fasta.write_to_fasta_file(sequences=all_known_genus_to_write, mode='a')
-
-        ticlust_logger.info("Completed genus level for %s families.", str(len(result_clusters)))
-        # we append all originally known sequences upto genus level to the output fasta
-        last_known_genus_from_input_fasta = self.filter_bac_seq_last_kown_at('genus', flatten=True)
-        all_known_genus_fasta.write_to_fasta_file(
-            sequences=last_known_genus_from_input_fasta,
-            mode='a'
-        )
-        self.fotu_gotu_list = self.get_fotu_gotu_map(all_known_family_fasta.fasta_file_path)
-
-        return all_known_genus_fasta.fasta_file_path
+        out_path = self.__get_fasta_file("All-Known-Genus").fasta_file_path
+        return self._complete_level(all_known_family_fasta_path, 'genus', out_path)
 
     def complete_species_level(self, all_known_genus_fasta_path: pl.Path) -> pl.Path:
         """
-        It completes the taxonomy upto species level for the sequences known upto genus level.
-        NOTE: All the sequences in the input fasta file should be known upto genus level and
-        should be from 'Bacteria' kingdom
+        Top-down: zOTUs known to genus (species unknown) are clustered into SOTUs.
+        The result is the full-taxonomy output file.
         """
-        all_known_genus_fasta = TaxedFastaFile(all_known_genus_fasta_path)
-        # Due to filter_bac_seq_last_kown_at, we are sure that the last known level is 'genus'
-        # and all the sequences are from 'Bacteria' kingdom
-        last_known_genus_taxs = all_known_genus_fasta.filter_tax_set_at_last_known_level('genus')
-        # Below is for getting sure that we are working with only bacteria
-        last_knwon_gen_bacteria = [
-            tax for tax in last_known_genus_taxs
-            if tax.kingdom == 'Bacteria'
+        return self._complete_level(all_known_genus_fasta_path, 'species', self.tic_output_fasta_path)
+
+    def _representative(self, seqs: List[Sequence]) -> Sequence:
+        """
+        The zOTU that stands for a SOTU or GOTU in bottom-up clustering: the one with the
+        most reads in the zOTU table; without a table, the longest sequence. Ties go to the
+        lowest zOTU ID.
+        """
+        if self.zotu_table is not None:
+            return min(seqs, key=lambda seq: self.zotu_table.abundance_key(seq.header.seq_id.id_str))
+        return min(seqs, key=lambda seq: (-len(seq.sequence), id_sort_key(seq.header.seq_id.id_str)))
+
+    def _merge_units(self, units: List[List[Sequence]], threshold: float) -> List[List[Sequence]]:
+        """
+        Clusters one representative per unit (a SOTU or a GOTU) at `threshold`. Every unit
+        joins the cluster of its representative, so whole units move together.
+        """
+        representatives = [self._representative(unit) for unit in units]
+        unit_of = {rep.header.seq_id.id_str: unit for rep, unit in zip(representatives, units)}
+        return [
+            [seq for rep in rep_cluster for seq in unit_of[rep.header.seq_id.id_str]]
+            for rep_cluster in self._cluster_seqs(representatives, threshold)
         ]
-        args_list = [
-            (tax, all_known_genus_fasta.fasta_file_path, self.cluster_thresholds['species'])
-            for tax in last_knwon_gen_bacteria
-        ]
+
+    def _bottom_up_group(self, seqs: List[Sequence]) -> Dict[str, List[List[Sequence]]]:
+        """
+        Bottom-up clustering of one group (same lineage, species unknown): SOTUs first, then
+        GOTUs if the genus is unknown, then FOTUs if the family is unknown. Returns the
+        clusters made at each rank.
+        """
+        levels = self.tax_cls.level_tax_map
+        last_ind = levels.index(seqs[0].header.taxonomy.last_known_level)
+        made = {'species': self._cluster_seqs(seqs, self.cluster_thresholds['species'])}
+        units = made['species']
+        for level in ('genus', 'family'):
+            if last_ind >= levels.index(level):
+                break
+            units = self._merge_units(units, self.cluster_thresholds[level])
+            made[level] = units
+        return made
+
+    def cluster_bottom_up(self, all_known_order_fasta_path: pl.Path) -> pl.Path:
+        """
+        Bottom-up clustering (--bottom-up). Inside each group of zOTUs with the same lineage
+        down to their last known rank (Kingdom included with 8 ranks): SOTUs at the species
+        threshold first, then GOTUs from one representative per SOTU, then FOTUs from one
+        representative per GOTU. A whole SOTU always goes into one GOTU and a whole GOTU
+        into one FOTU, so the clusters are nested. Nearly identical zOTUs are therefore
+        always compared at species level; the genus and family thresholds hold between
+        representatives (a single zOTU can be a little further from them).
+        The result is the full-taxonomy output file.
+        """
+        levels = self.tax_cls.level_tax_map
+        species_ind = levels.index('species')
+        groups, carried = self._group_by_lineage(
+            all_known_order_fasta_path,
+            lambda tax: levels.index(tax.last_known_level) < species_ind
+        )
+        lineages = sorted(groups)
         with ThreadPoolExecutor(max_workers=self.threads) as executor:
-            result_clusters = list(
-                executor.map(
-                    lambda args_tup: self.grow_taxonomy(*args_tup),
-                    args_list
-                )
+            made_per_group = list(executor.map(lambda lineage: self._bottom_up_group(groups[lineage]), lineages))
+        for level in ('family', 'genus', 'species'):
+            self._name_clusters(
+                [cluster for made in made_per_group for cluster in made.get(level, [])],
+                level
             )
-            # make sure that each thread is done
-            for _ in result_clusters:
-                pass
-        all_known_species_fasta = TaxedFastaFile(self.tic_output_fasta_path)
-        all_known_speceis_to_write = []
-        for ind, clusters_list in enumerate(result_clusters):
-            ind += 1
-            for inner_ind, cluster in enumerate(clusters_list):
-                inner_ind += 1
-                sotu_id = 'SOTU' + self.concat_nums(ind, inner_ind)
-                cluster.set_level('species', sotu_id)
-                all_known_speceis_to_write += list(cluster)
-
-        all_known_species_fasta.write_to_fasta_file(sequences=all_known_speceis_to_write, mode='a')
-        ticlust_logger.info("Completed species level for %s genera.", str(len(result_clusters)))
-
-        # finally we append all the sequences known upto species level to the output fasta
-        last_known_species_from_input_fasta = self.filter_bac_seq_last_kown_at(
-            'species',
-            flatten=True
+        out_fasta = TaxedFastaFile(self.tic_output_fasta_path, self.tax_cls)
+        out_fasta.write_to_fasta_file(
+            sequences=[seq for lineage in lineages for seq in groups[lineage]] + carried,
+            mode='w'
         )
-        all_known_species_fasta.write_to_fasta_file(
-            sequences=last_known_species_from_input_fasta,
-            mode='a'
-        )
-        # getting the maps
-        self.gotu_sotu_list = self.get_gotu_sotu_map(all_known_species_fasta.fasta_file_path)
-        self.sotu_zotu_list = self.get_sotu_zotu_map(all_known_species_fasta.fasta_file_path)
+        ticlust_logger.info("Completed bottom-up clustering for %s groups.", len(lineages))
+        return out_fasta.fasta_file_path
 
-        return all_known_species_fasta.fasta_file_path
+    def assign_known(self, all_known_order_fasta_path: pl.Path) -> pl.Path:
+        """
+        "Classify before inventing" (--assign-to-known). Before new FOTUs/GOTUs/SOTUs are made,
+        every zOTU whose family, genus or species is unknown is compared with the zOTUs of the
+        same lineage (Kingdom included with 8 ranks) whose rank is known. If its best hit
+        reaches that rank's threshold, it takes the hit's name (ties: the alphabetically first
+        name) and is listed in Map-Assigned-By-TIC.tab. Done for family, then genus, then
+        species, so a zOTU that gets a family can also get a genus.
+        """
+        levels = self.tax_cls.level_tax_map
+        seqs = TaxedFastaFile(all_known_order_fasta_path, self.tax_cls).get_sequences()
+        uclust = TICUClust(uclust_work_pd=self.uclust_wd)
+        for level in ('family', 'genus', 'species'):
+            level_ind = levels.index(level)
+            parent_level = levels[level_ind - 1]
+            queries = defaultdict(list)
+            references = defaultdict(list)
+            for seq in seqs:
+                tax = seq.header.taxonomy
+                last_ind = levels.index(tax.last_known_level)
+                lineage = tax.get_tax_upto(parent_level, ret_type='str').lower()
+                if last_ind == level_ind - 1:
+                    queries[lineage].append(seq)
+                elif last_ind >= level_ind:
+                    references[lineage].append(seq)
+            for lineage in sorted(queries):
+                if not references.get(lineage):
+                    continue
+                ref_by_id = {ref.header.seq_id.id_str: ref for ref in references[lineage]}
+                hits = uclust.search_best_hits(
+                    queries[lineage], references[lineage], self.cluster_thresholds[level]
+                )
+                for query in queries[lineage]:
+                    query_hits = hits.get(query.header.seq_id.id_str)
+                    if not query_hits:
+                        continue
+                    best_identity = max(identity for _, identity in query_hits)
+                    # ties: the alphabetically first name, then the lowest reference ID
+                    name, best_hit = min(
+                        (
+                            (ref_by_id[target].header.taxonomy.get_level(level), target)
+                            for target, identity in query_hits if identity == best_identity
+                        ),
+                        key=lambda hit: (hit[0].lower(), hit[0], id_sort_key(hit[1]))
+                    )
+                    query.header.taxonomy.set_level(level, name)
+                    self.assigned_records.append(
+                        (query.header.seq_id.id_str, level, name, best_hit, round(best_identity, 2))
+                    )
+        assigned_fasta = self.__get_fasta_file("All-Known-Order-Assigned")
+        assigned_fasta.write_to_fasta_file(sequences=seqs, mode='a')
+        ticlust_logger.info("Assigned %d zOTU ranks to known taxa.", len(self.assigned_records))
+        return assigned_fasta.fasta_file_path
+
+    def write_assigned_map_to_file(self) -> None:
+        levels = self.tax_cls.level_tax_map
+        records = sorted(
+            self.assigned_records,
+            key=lambda record: (id_sort_key(record[0]), levels.index(record[1]))
+        )
+        with open(self.assigned_file_path, 'w', encoding='utf-8') as map_file_io:
+            map_file_io.write("ZOTU\tRank\tAssignedName\tBestHit\tIdentity\n")
+            for zotu, level, name, best_hit, identity in records:
+                map_file_io.write(f"{zotu}\t{level}\t{name}\t{best_hit}\t{identity}\n")
 
     def write_fotu_gotu_map_to_file(self, fasta_file_path: pl.Path) -> None:
-        map_list = self.get_fotu_gotu_map(fasta_file_path)
+        map_list = self.get_fotu_gotu_map(fasta_file_path, self.tax_cls)
         with open(self.fotu_gotu_file_path, 'w', encoding='utf-8') as map_file_io:
             map_file_io.write("FOTU\tGOTU\n")
             for fotu, gotu in map_list:
                 map_file_io.write(f"{fotu}\t{gotu}\n")
 
-    def write_gotu_sotu_map_to_file(self, fasta_file_path: pl.Path) -> None:
-        map_list = self.get_gotu_sotu_map(fasta_file_path)
+    def write_gotu_sotu_map_to_file(self, fasta_file_path: pl.Path) -> List[Tuple[str, str]]:
+        """
+        (genus, SOTU ID) pairs, with the same SOTU IDs as Map-SOTU-ZOTU.tab and the SOTU table
+        (a species named in the input appears under its SOTU<n> ID, not its name).
+        """
+        sotu_zotus = self.__species_zotus_pair_to_dict(self.get_sotu_zotu_map(fasta_file_path, tax_cls=self.tax_cls))
+        sotu_of_zotu = {zotu: sotu for sotu, zotus in sotu_zotus.items() for zotu in zotus}
+        map_list = sorted(
+            {
+                (tax.full_level('genus'), sotu_of_zotu[seq_id.id_str])
+                for seq_id, tax in TaxedFastaFile(fasta_file_path, self.tax_cls).get_seq_id_tax_map().items()
+                if seq_id.id_str in sotu_of_zotu
+            },
+            key=lambda pair: (id_sort_key(pair[0]), id_sort_key(pair[1]))
+        )
         with open(self.gotu_sotu_file_path, 'w', encoding='utf-8') as map_file_io:
             map_file_io.write("GOTU\tSOTU\n")
             for gotu, sotu in map_list:
                 map_file_io.write(f"{gotu}\t{sotu}\n")
+        return map_list
 
     def write_sotu_zotu_map_to_file(self, fasta_file_path: pl.Path) -> None:
-        map_list = self.get_sotu_zotu_map(fasta_file_path)
+        """
+        One row per SOTU and zOTU. The first zOTU of each SOTU is its main zOTU: the one with
+        the most reads (ties: lowest zOTU ID), the same one the SOTU table and the SOTU
+        sequence file use. Without a zOTU table, the zOTUs are in ID order.
+        """
+        map_list = self.get_sotu_zotu_map(fasta_file_path, tax_cls=self.tax_cls)
         map_dict = self.__species_zotus_pair_to_dict(map_list)
-        if self.zotu_table:
-            # if there is a zotu_table given to TIC then the zotus
-            # will be sorted by abundance.
-            map_dict = {
-                sotu: self.zotu_table.sort_zotus_by_abundance(zotus)
-                for sotu, zotus in map_dict.items()
-            }
         with open(self.sotu_zotu_file_path, 'w', encoding='utf-8') as map_file_io:
             map_file_io.write("SOTU\tZOTU\n")
-            for sotu, zotu_li in map_dict.items():
-                for zotu in zotu_li:
+            for sotu in sorted(map_dict, key=id_sort_key):
+                zotus = map_dict[sotu]
+                if self.zotu_table:
+                    zotus = self.zotu_table.sort_zotus_by_abundance(zotus)
+                else:
+                    zotus = sorted(zotus, key=id_sort_key)
+                for zotu in zotus:
                     map_file_io.write(f"{sotu}\t{zotu}\n")
 
     @staticmethod
-    def get_fotu_gotu_map(taxed_fasta_path: pl.Path) -> List[Tuple[str, str]]:
-        taxed_fasta_obj = TaxedFastaFile(taxed_fasta_path)
+    def get_fotu_gotu_map(taxed_fasta_path: pl.Path, tax_cls: type = Taxonomy) -> List[Tuple[str, str]]:
+        taxed_fasta_obj = TaxedFastaFile(taxed_fasta_path, tax_cls)
         return taxed_fasta_obj.get_map_to_parent('family', 'genus')
 
     @staticmethod
-    def get_gotu_sotu_map(taxed_fasta_path: pl.Path) -> List[Tuple[str, str]]:
-        taxed_fasta_obj = TaxedFastaFile(taxed_fasta_path)
+    def get_gotu_sotu_map(taxed_fasta_path: pl.Path, tax_cls: type = Taxonomy) -> List[Tuple[str, str]]:
+        taxed_fasta_obj = TaxedFastaFile(taxed_fasta_path, tax_cls)
         return taxed_fasta_obj.get_map_to_parent('genus', 'species')
 
     @staticmethod
     def get_sotu_zotu_map(
         taxed_fasta_path: pl.Path,
-        complete_sotu_tax: bool = False) -> List[Tuple[str, str]]:
+        complete_sotu_tax: bool = False,
+        tax_cls: type = Taxonomy) -> List[Tuple[str, str]]:
         """
-        Given a fasta file path, it returns a list of tuples of SOTU and ZOTU.
+        Given a fasta file path, it returns a sorted list of (species, zOTU) pairs. The species is
+        the SOTU ID TIClust made, or, for a species named in the input, its whole lineage (lowercase).
         NOTE if value at species level is not uniuqe, in the whole taxonomic
         tree then we end of with multiple ZOTUs for a single SOTU. For example,
         if there are two species with the same name but different genus, then
@@ -1932,12 +2226,16 @@ class TICAnalysis:
             curr_line = fasta.readline().strip()
             while curr_line:
                 if curr_line.startswith('>'):
-                    seq_header = SeqHeader(curr_line)
-                    if seq_header.taxonomy.is_known_upto('species'):
-                        sotu = seq_header.taxonomy.species
+                    seq_header = SeqHeader(curr_line, tax_cls)
+                    sotu = seq_header.taxonomy.full_level('species')
+                    if sotu:
                         sotu_comp_tax = sotu
                         if complete_sotu_tax:
-                            sotu_comp_tax = ";".join(seq_header.taxonomy.tax_list[:7])
+                            sotu_comp_tax = seq_header.taxonomy.full_tax
+                        elif not re.fullmatch(MADE_UP_PREFIX['species'] + r"\d+", sotu, re.IGNORECASE):
+                            # a real species name (e.g. 'Lachnospiraceae bacterium') can occur under
+                            # several genera; only name and lineage together are one species
+                            sotu_comp_tax = seq_header.taxonomy.full_tax.lower()
 
                         map_set.add((str(sotu_comp_tax), str(seq_header.seq_id)))
                     else:
@@ -1947,17 +2245,16 @@ class TICAnalysis:
                             str(seq_header.seq_id)
                         )
                 curr_line = fasta.readline().strip()
-        map_list = list(map_set)
-        sorted(map_list, key=lambda x: x[0])
-        return map_list
+        return sorted(map_set, key=lambda pair: (id_sort_key(pair[0]), id_sort_key(pair[1])))
 
     def append_non_bacteria_seqs(self, fasta_file_path: pl.Path) -> None:
-        non_bacteria_seqs = []
-        non_bacteria_seqs = self.fasta_file.filter_seq_by_level_value('kingdom', 'Archaea')
-        non_bacteria_seqs += self.fasta_file.filter_seq_by_level_value('kingdom', 'Eukaryota')
-        non_bacteria_seqs += self.fasta_file.filter_seq_by_level_value('kingdom', 'Viruses')
-        non_bacteria_seqs += self.fasta_file.filter_seq_by_level_value('kingdom', 'Viroids')
-        non_bacteria_seqs += self.fasta_file.filter_seq_by_level_value('kingdom', 'NA-Kingdom')
+        """
+        Writes every input sequence whose Domain is not exactly 'Bacteria' (Archaea, Eukaryota,
+        unclassified, ...), so each sequence ends up either here or among the clustered bacteria.
+        """
+        non_bacteria_seqs = [
+            seq for seq in self.fasta_file.get_sequences() if seq.header.taxonomy.domain != 'Bacteria'
+        ]
         ticlust_logger.info(
             "Appending %s non-bacteria sequences to the output fasta.", str(len(non_bacteria_seqs))
         )
@@ -1965,29 +2262,26 @@ class TICAnalysis:
             for seq in non_bacteria_seqs:
                 fasta.write(str(seq) + '\n')
 
-    @staticmethod
-    def generate_id(input_str: str, prefix: str, length: int = 4) -> str:
-        """
-        It generates a unique id for the given string.
-        NOTE There is a risk of hash collision.
-        """
-        hash_object = hashlib.sha256(str(input_str).lower().encode())
-        hash_hex = hash_object.hexdigest()
-        # Take the first 'length' digits of the hash
-        short_hash_str = hash_hex[:length]
-        # Convert the short hash to an integer
-        short_hash_int = int(short_hash_str, 16)
-
-        return str(prefix) + str(short_hash_int)
-
     def __species_zotus_pair_to_dict(self, sotu_zotu_map_pairs: List[Tuple[str, str]]) -> dict:
-        sotu_to_zotu_map = {}
-        for sotu, zotu in sotu_zotu_map_pairs:
-            zotus = sotu_to_zotu_map.get(sotu, [])
-            zotus.append(zotu)
-            sotu = sotu if "SOTU" in sotu else self.generate_id(sotu, "SOTU0")
-            sotu_to_zotu_map[sotu] = zotus
-        return sotu_to_zotu_map
+        """
+        Groups the zOTUs by species and returns {SOTU ID: [zOTU, ...]}. SOTUs made by TIClust
+        keep their ID. A species that already had a real name in the input (e.g.
+        'Escherichia coli', one per lineage) gets the next free SOTU<n> ID, ordered by its lowest zOTU.
+        """
+        species_zotus = defaultdict(list)
+        for species, zotu in sotu_zotu_map_pairs:
+            species_zotus[species].append(zotu)
+        made_up = re.compile(MADE_UP_PREFIX['species'] + r"(\d+)", re.IGNORECASE)
+        used_numbers = [
+            int(match.group(1)) for match in (made_up.fullmatch(name) for name in species_zotus) if match
+        ]
+        next_number = max(used_numbers + [self.id_offsets['species']], default=0) + 1
+        named = sorted(
+            (name for name in species_zotus if not made_up.fullmatch(name)),
+            key=lambda name: min(id_sort_key(zotu) for zotu in species_zotus[name])
+        )
+        sotu_ids = {name: f"{MADE_UP_PREFIX['species']}{number}" for number, name in enumerate(named, next_number)}
+        return {sotu_ids.get(name, name): zotus for name, zotus in species_zotus.items()}
 
     def get_sotu_table_lines(
             self,
@@ -2005,7 +2299,7 @@ class TICAnalysis:
             return {}
 
         known_species_fasta = pl.Path(known_species_fasta).resolve()
-        known_species_fasta = TaxedFastaFile(known_species_fasta)
+        known_species_fasta = TaxedFastaFile(known_species_fasta, self.tax_cls)
         sotu_to_zotu_map = self.__species_zotus_pair_to_dict(sotu_zotu_map)
         sotu_to_line_map = {}
         for sotu, zotus in sotu_to_zotu_map.items():
@@ -2016,7 +2310,7 @@ class TICAnalysis:
             new_sotu_to_line_map[cent_z] = (
                 sotu,
                 counts,
-                known_species_fasta.get_seq_by_seq_id([cent_z])[0].header.taxonomy.tax_str
+                known_species_fasta.get_seq_by_seq_id([cent_z])[0].header.taxonomy.full_tax
             )
         sotu_to_line_map = new_sotu_to_line_map
         return sotu_to_line_map
@@ -2034,13 +2328,15 @@ class TICAnalysis:
             )
             return None
 
-        species_zotus_map: List[Tuple[str, str]] = self.get_sotu_zotu_map(known_species_fasta)
+        species_zotus_map: List[Tuple[str, str]] = self.get_sotu_zotu_map(
+            known_species_fasta, tax_cls=self.tax_cls
+        )
         sotu_zotu_map = species_zotus_map
         sotu_to_line_map = self.get_sotu_table_lines(sotu_zotu_map, known_species_fasta)
         sotu_df = pd.DataFrame(
             columns=["#SOTU"] + self.zotu_table.sample_ids + ["Taxonomy"]
         )
-        for _, (sotu, counts, tax) in sotu_to_line_map.items():
+        for sotu, counts, tax in sorted(sotu_to_line_map.values(), key=lambda line: id_sort_key(line[0])):
             # write the line to the dataframe
             sotu_df.loc[sotu] = [sotu] + counts + [tax]
         if not sotu_df.empty:
@@ -2064,29 +2360,31 @@ class TICAnalysis:
                 " Skipping the ZOTU table taxonomy update."
             )
             return None
-        all_known_species_fasta_obj = TaxedFastaFile(known_species_fasta)
+        all_known_species_fasta_obj = TaxedFastaFile(known_species_fasta, self.tax_cls)
         seq_id_tax_map = all_known_species_fasta_obj.get_seq_id_tax_map()
         seq_id_str_tax_map = {
             seq_id.id_str: tax.full_tax for seq_id, tax in seq_id_tax_map.items()
         }
         # non_bact_fasta
-        non_bact_fasta = TaxedFastaFile(non_bact_fasta)
+        non_bact_fasta = TaxedFastaFile(non_bact_fasta, self.tax_cls)
         non_bact_seq_id_tax_map = non_bact_fasta.get_seq_id_tax_map()
         non_bact_seq_id_str_tax_map = {
-            # NOTE: full_tax forces the taxonomy to 7 levels
+            # NOTE: full_tax forces the taxonomy to all ranks (7, or 8 with SILVA >= 144)
             seq_id.id_str: tax.full_tax for seq_id, tax in non_bact_seq_id_tax_map.items()
         }
         # only bacterial ZOTU table
         self.zotu_table.update_taxonomy(
             list(seq_id_str_tax_map.items()),
-            self.zotu_table_bact_file
+            self.zotu_table_bact_file,
+            tax_cls=self.tax_cls
         )
         # all zotus with full taxonomy
         if len(non_bact_seq_id_str_tax_map) > 0:
             non_bact_seq_id_str_tax_map.update(seq_id_str_tax_map)
             self.zotu_table.update_taxonomy(
                 list(non_bact_seq_id_str_tax_map.items()),
-                self.zotu_table_full_tax_file
+                self.zotu_table_full_tax_file,
+                tax_cls=self.tax_cls
             )
         return None
 
@@ -2097,40 +2395,94 @@ class TICAnalysis:
         It extracts the sequences of the SOTUs from the source fasta file and
          writes them to a new file.
         """
-        seq_list = []
         known_species_fasta = pl.Path(known_species_fasta).resolve()
-        known_species_fasta_obj = TaxedFastaFile(known_species_fasta)
-        species_zotus_map: List[Tuple[str, str]] = self.get_sotu_zotu_map(known_species_fasta)
+        known_species_fasta_obj = TaxedFastaFile(known_species_fasta, self.tax_cls)
+        species_zotus_map: List[Tuple[str, str]] = self.get_sotu_zotu_map(
+            known_species_fasta, tax_cls=self.tax_cls
+        )
         sotu_zotu_map = species_zotus_map
         sotu_to_line_map = self.get_sotu_table_lines(sotu_zotu_map, known_species_fasta)
-        for cent_z, (sotu, _, _) in sotu_to_line_map.items():
-            curr_seq = known_species_fasta_obj.get_seq_by_seq_id([cent_z])[0]
-            curr_seq.header.seq_id.id_str = sotu
-            seq_list.append(curr_seq)
+        with open(self.sotu_fasta_path, 'w', encoding='utf-8') as sotu_fasta:
+            for cent_z, (sotu, _, tax) in sorted(sotu_to_line_map.items(), key=lambda item: id_sort_key(item[1][0])):
+                curr_seq = known_species_fasta_obj.get_seq_by_seq_id([cent_z])[0]
+                # the full path, so a finished output file (with NA-Phylum etc.) gives the same result
+                sotu_fasta.write(f">{sotu} {Taxonomy.tax_tag}{tax}\n{curr_seq.sequence}\n")
 
-        self.fasta_file.write_to_fasta_file(
-            sequences=seq_list,
-            mode='w',
-            output_file_path=self.sotu_fasta_path
-        )
+    def finalize_outputs(self) -> None:
+        """
+        Last step of run(), after all clustering. In every output file with taxonomy:
+        placeholders like 'NA_phylum__Bacteria' (needed while clustering) become 'NA-Phylum',
+        every taxonomy gets exactly 7 ranks, and records are sorted by ID. With 8 ranks
+        (SILVA >= 144) the full result is also written as '<name>-8Levels.<ext>'
+        (exactly 8 ranks), and the normal files get the Kingdom taken out.
+        """
+        eight_ranks = self.tax_cls is Taxonomy8
+        for path in (
+                self.tic_output_fasta_path,
+                self.sotu_fasta_path,
+                self.non_bact_fasta_path,
+                self.sotu_table_path,
+                self.zotu_table_bact_file,
+                self.zotu_table_full_tax_file):
+            if not path.is_file():
+                continue
+            if eight_ranks:
+                eight_level_path = path.with_name(f"{path.stem}-8Levels{path.suffix}")
+                self._rewrite_taxonomies(path, eight_level_path, drop_kingdom=False)
+            self._rewrite_taxonomies(path, path, drop_kingdom=eight_ranks)
 
-    @staticmethod
-    def concat_nums(num_1: int, num_2: int) -> str:
-        """Encodes two numbers into a single unique number."""
-        assert num_1 > 0 and num_2 > 0, "Both numbers should be non-negative!"
-        num_1_str = str(num_1)
-        num_2_str = str(num_2)
-        return f"{num_1_str}0{num_2_str}"
+    def _format_taxonomy(self, tax_str: str, drop_kingdom: bool) -> str:
+        n_ranks = self.tax_cls.complete_taxonomy_length
+        ranks = [na_filler_to_placeholder(rank.strip()) for rank in tax_str.strip().rstrip(';').split(';')]
+        ranks = (ranks + [''] * n_ranks)[:n_ranks]
+        if drop_kingdom:
+            del ranks[self.tax_cls.level_tax_map.index('kingdom')]
+        return ';'.join(ranks)
+
+    def _rewrite_taxonomies(self, src_path: pl.Path, dest_path: pl.Path, drop_kingdom: bool) -> None:
+        with open(src_path, 'r', encoding='utf-8') as src_fio:
+            lines = [line.rstrip("\n") for line in src_fio if line.strip()]
+        if not lines:
+            out_lines = []
+        elif src_path.suffix == '.fasta':
+            records = []
+            for line in lines:
+                if line.startswith('>'):
+                    match = Taxonomy.tax_regex.search(line)
+                    if match:
+                        line = (
+                            line[:match.start('tax')]
+                            + self._format_taxonomy(match.group('tax'), drop_kingdom)
+                            + line[match.end('tax'):]
+                        )
+                    records.append([line])
+                elif records:
+                    records[-1].append(line)
+            records.sort(key=lambda record: id_sort_key(SeqID(record[0]).id_str))
+            out_lines = [line for record in records for line in record]
+        else:
+            header, rows = lines[0], [line.split('\t') for line in lines[1:]]
+            columns = [col.strip().lower() for col in header.split('\t')]
+            if 'taxonomy' in columns:
+                tax_ind = columns.index('taxonomy')
+                for row in rows:
+                    if tax_ind < len(row):
+                        row[tax_ind] = self._format_taxonomy(row[tax_ind], drop_kingdom)
+            rows.sort(key=lambda row: id_sort_key(row[0]))
+            out_lines = [header] + ['\t'.join(row) for row in rows]
+        with open(dest_path, 'w', encoding='utf-8') as dest_fio:
+            dest_fio.write(''.join(line + '\n' for line in out_lines))
 
     def __del__(self):
-        if hasattr(self, 'uclust_wd'):
-            shutil.rmtree(self.uclust_wd, ignore_errors=True)
+        self.cleanup()
 
     def cleanup(self, full: bool = False):
         if full and hasattr(self, 'tic_wd'):
             shutil.rmtree(self.tic_wd, ignore_errors=True)
         if hasattr(self, 'uclust_wd'):
             shutil.rmtree(self.uclust_wd, ignore_errors=True)
+        if getattr(self, '_input_copy_dir', None):
+            shutil.rmtree(self._input_copy_dir, ignore_errors=True)
 
     def __enter__(self):
         return self

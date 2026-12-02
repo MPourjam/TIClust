@@ -22,7 +22,7 @@ class TestTaxonomy:
         # log tax_str
         ticlust_logger.info(taxonomy.tax_str)
         assert taxonomy.tax_str == "kingdom;phylum;class;order;family;genus;species"
-        assert taxonomy.kingdom == "kingdom"
+        assert taxonomy.domain == "kingdom"
         assert taxonomy.phylum == "phylum"
         assert taxonomy.class_ == "class"
         assert taxonomy.order == "order"
@@ -34,38 +34,38 @@ class TestTaxonomy:
         tax_str = "tax=Unclassified"
         taxonomy = stic.Taxonomy(tax_str)
         assert taxonomy.tax_str == ""
-        assert taxonomy.kingdom == "NA-Kingdom"
+        assert taxonomy.domain == "NA-Domain"
         assert taxonomy.phylum == "NA-Phylum"
         assert taxonomy.class_ == "NA-Class"
         assert taxonomy.order == "NA-Order"
         assert taxonomy.family == "NA-Family"
         assert taxonomy.genus == "NA-Genus"
         assert taxonomy.species == "NA-Species"
-        assert taxonomy.full_tax == "NA-Kingdom;NA-Phylum;NA-Class;NA-Order;NA-Family;NA-Genus;NA-Species"
+        assert taxonomy.full_tax == "NA-Domain;NA-Phylum;NA-Class;NA-Order;NA-Family;NA-Genus;NA-Species"
         assert taxonomy.last_known_level == ""
         assert taxonomy.orig_tax == "Unclassified"
         assert str(taxonomy) == ""
-        assert taxonomy.get_level("kingdom") == "NA-Kingdom"
+        assert taxonomy.get_level("domain") == "NA-Domain"
 
     def test_taxonomy_all_invalid(self):
         tax_str = "tax=;;;;;;"
         taxonomy = stic.Taxonomy(tax_str)
         assert taxonomy.tax_str == ""
-        assert taxonomy.kingdom == "NA-Kingdom"
+        assert taxonomy.domain == "NA-Domain"
         assert taxonomy.phylum == "NA-Phylum"
         assert taxonomy.class_ == "NA-Class"
         assert taxonomy.order == "NA-Order"
         assert taxonomy.family == "NA-Family"
         assert taxonomy.genus == "NA-Genus"
         assert taxonomy.species == "NA-Species"
-        assert taxonomy.full_tax == "NA-Kingdom;NA-Phylum;NA-Class;NA-Order;NA-Family;NA-Genus;NA-Species"
+        assert taxonomy.full_tax == "NA-Domain;NA-Phylum;NA-Class;NA-Order;NA-Family;NA-Genus;NA-Species"
         assert taxonomy.last_known_level == ""
         assert taxonomy.orig_tax == ";;;;;;"
         # It's unclassified and we don't know if it's a bacterial sequence. ref: Taxonomy.__str__
         assert str(taxonomy) == ""
         assert taxonomy.tax_list == ['']
         assert taxonomy.full_tax_list == [
-            'NA-Kingdom',
+            'NA-Domain',
             'NA-Phylum',
             'NA-Class',
             'NA-Order',
@@ -80,7 +80,7 @@ class TestTaxonomy:
         tax_str = "tax=Bacteria;Proteobacteria;Alphaproteobacteria;SAR11 clade;Clade III"
         taxonomy = stic.Taxonomy(tax_str)
         assert taxonomy.tax_str == "Bacteria;Proteobacteria;Alphaproteobacteria;SAR11 clade;Clade III"
-        assert taxonomy.kingdom == "Bacteria"
+        assert taxonomy.domain == "Bacteria"
         assert taxonomy.phylum == "Proteobacteria"
         assert taxonomy.class_ == "Alphaproteobacteria"
         assert taxonomy.order == "SAR11 clade"
@@ -99,7 +99,7 @@ class TestTaxonomy:
             "Pucciniomycetes;Pucciniales;Pucciniaceae;Gymnosporangium"
         taxonomy = stic.Taxonomy(tax_str)
         assert taxonomy.tax_str == "Eukaryota;Amorphea;Obazoa;Opisthokonta;Nucletmycea;Fungi;Dikarya"
-        assert taxonomy.kingdom == "Eukaryota"
+        assert taxonomy.domain == "Eukaryota"
         assert taxonomy.phylum == "Amorphea"
         assert taxonomy.class_ == "Obazoa"
         assert taxonomy.order == "Opisthokonta"
@@ -108,7 +108,7 @@ class TestTaxonomy:
         assert taxonomy.species == "Dikarya"
         assert taxonomy.full_tax == "Eukaryota;Amorphea;Obazoa;Opisthokonta;Nucletmycea;Fungi;Dikarya"
         assert taxonomy.last_known_level == "species"
-        assert taxonomy.get_level("kingdom") == "Eukaryota"
+        assert taxonomy.get_level("domain") == "Eukaryota"
 
     def test_get_tax_upto(self):
         tax_str = "tax=kingdom;phylum;class;order;family;genus;species;"
@@ -336,7 +336,7 @@ class TestSequenceCluster:
         output_file_path.unlink()  # Clean up the test file
 
 
-class TestKingdomCluster:
+class TestDomainCluster:
 
     def setup_method(self):
         self.header1 = ">seq1 tax=kingdom;phylum;class;order;family;genus;species;"
@@ -357,14 +357,14 @@ class TestKingdomCluster:
 
         self.sequences = [self.seq1, self.seq2, self.seq3, self.seq4]
 
-    def test_kingdom_cluster_initialization(self):
-        cluster = stic.KingdomCluster(self.sequences, centroid=self.seq1)
+    def test_domain_cluster_initialization(self):
+        cluster = stic.DomainCluster(self.sequences, centroid=self.seq1)
         assert cluster.centroid == self.seq1
         assert len(cluster.sequences) == 4
         assert cluster.homogenous_tax_group
 
     def test_add_sequence(self):
-        cluster = stic.KingdomCluster(self.sequences, centroid=self.seq1)
+        cluster = stic.DomainCluster(self.sequences, centroid=self.seq1)
         new_header = ">seq5 tax=kingdom;phylum;class;order;family;genus;species;"
         new_sequence = "ATCGATCGATCG"
         new_seq = stic.Sequence(new_header, new_sequence)
@@ -378,21 +378,21 @@ class TestKingdomCluster:
             cluster.add_sequence(new_seq)
 
     def test_set_level(self):
-        cluster = stic.KingdomCluster(self.sequences, centroid=self.seq1)
+        cluster = stic.DomainCluster(self.sequences, centroid=self.seq1)
         cluster.set_level("family", "new_family")
         for seq in cluster.sequences:
             assert seq.header.taxonomy.family == "new_family"
 
     def test_closest_common_ancestor(self):
-        cluster = stic.KingdomCluster(self.sequences, centroid=self.seq1)
+        cluster = stic.DomainCluster(self.sequences, centroid=self.seq1)
         common_ancestor = cluster.closest_common_ancestor
         assert common_ancestor.tax_str == "kingdom;phylum;class;order;family;genus;species"
 
     def test_is_homogenous_group(self):
-        assert stic.KingdomCluster.is_homogenous_group(self.sequences, upto_level="kingdom")
+        assert stic.DomainCluster.is_homogenous_group(self.sequences, upto_level="domain")
 
     def test_write_to_fasta(self, tmp_path):
-        cluster = stic.KingdomCluster(self.sequences, centroid=self.seq1)
+        cluster = stic.DomainCluster(self.sequences, centroid=self.seq1)
         output_file_path = tmp_path.joinpath("test_output.fasta")
         cluster.write_to_fasta(output_file_path)
         with open(output_file_path, 'r') as f:
@@ -1083,7 +1083,7 @@ class TestTICAnalysis:
         output_fasta_path = self.tic_analysis.tic_output_fasta_path
         # sequence ids of input and output fasta files should be the same
         output_fasta = stic.TaxedFastaFile(output_fasta_path)
-        bac_input_seqs = [] + self.tic_analysis.filter_bac_seq_last_kown_at("kingdom", flatten=True)
+        bac_input_seqs = [] + self.tic_analysis.filter_bac_seq_last_kown_at("domain", flatten=True)
         bac_input_seqs += self.tic_analysis.filter_bac_seq_last_kown_at("phylum", flatten=True)
         bac_input_seqs += self.tic_analysis.filter_bac_seq_last_kown_at("class", flatten=True)
         bac_input_seqs += self.tic_analysis.filter_bac_seq_last_kown_at("order", flatten=True)
@@ -1095,9 +1095,9 @@ class TestTICAnalysis:
         for seq_id in bac_input_seq_ids:
             assert seq_id in output_seq_ids
         assert len(bac_input_seq_ids) == len(output_seq_ids)
-        # all sequences in the output file should have full taxonomy
-        for taxa in output_fasta.tax_obj_set:
-            assert taxa.last_known_level == "species"
+        # all sequences in the output file should have full taxonomy (a species name or SOTU in the full path)
+        for taxa in output_fasta.tax_obj_list:
+            assert taxa.full_level("species")
         all_input_seqs = self.tic_analysis.fasta_file.get_seq_ids()
         non_bac_fasta = stic.TaxedFastaFile(self.tic_analysis.non_bact_fasta_path)
         non_bac_seq_ids = non_bac_fasta.get_seq_ids()
@@ -1131,10 +1131,10 @@ class TestTICAnalysis:
     def test_taxonomy_completeness(self):
         output_fasta_path = self.tic_analysis.tic_output_fasta_path
         output_fasta = stic.TaxedFastaFile(output_fasta_path)
-        tax_obj_set = output_fasta.tax_obj_set
-        for tax in tax_obj_set:
-            assert tax.last_known_level == "species"
-        assert all([tax.last_known_level == "species" for tax in tax_obj_set])
+        tax_obj_list = output_fasta.tax_obj_list
+        for tax in tax_obj_list:
+            assert tax.full_level("species")
+        assert all([len(tax.full_tax_list) == len(stic.Taxonomy.level_tax_map) for tax in tax_obj_list])
 
     def test_taxonomy_consistency(self, fix_parent_child_pairs):
         output_fasta_path = self.tic_analysis.tic_output_fasta_path
@@ -1254,20 +1254,20 @@ class TestTICAnalysisSmall:
     def test_fill_upto_order(self, fix_fill_upto_order):
         with open(fix_fill_upto_order, 'r') as f:
             lines = f.readlines()
-        # only 3 sequences have incomplete taxonomy upto the order level + 1 sequence with known order level
-        assert len(lines) == 8
+        # all 7 bacterial sequences: 3 filled in down to order, 4 already known to order or deeper
+        assert len(lines) == 14
 
     def test_complete_family_level(self, fix_complete_family_level):
         with open(fix_complete_family_level, 'r') as f:
             lines = f.readlines()
-        # 4 sequences with known order level but unknown family level + 1 sequence with known family level
-        assert len(lines) == 10
+        # all 7 bacterial sequences; the 4 known only down to order now have a FOTU
+        assert len(lines) == 14
 
     def test_complete_genus_level(self, fix_complete_genus_level):
         with open(fix_complete_genus_level, 'r') as f:
             lines = f.readlines()
-        # 5 sequences with known family level but unknown genus level + 1 sequence with known genus level
-        assert len(lines) == 12
+        # all 7 bacterial sequences; the 5 known only down to family now have a GOTU
+        assert len(lines) == 14
 
     def test_complete_species_level(self, fix_complete_species_level):
         with open(fix_complete_species_level, 'r') as f:
@@ -1289,9 +1289,9 @@ class TestTICAnalysisSmall:
         for seq_id in input_seq_ids:
             assert seq_id in output_seq_ids
         assert len(input_seq_ids) == len(output_seq_ids)
-        # all sequences in the output file should have full taxonomy
-        for taxa in output_fasta.tax_obj_set:
-            assert taxa.last_known_level == "species"
+        # all sequences in the output file should have full taxonomy (a species name or SOTU in the full path)
+        for taxa in output_fasta.tax_obj_list:
+            assert taxa.full_level("species")
 
 
 @pytest.mark.medium_test
@@ -1451,17 +1451,18 @@ class TestTICAnalysisMixedKingdoms:
     def test_fill_upto_order(self, fix_fill_upto_order):
         with open(fix_fill_upto_order, 'r') as f:
             lines = f.readlines()
-        assert len(lines) == 212
+        # every step's file holds all 657 bacterial sequences
+        assert len(lines) == 1314
 
     def test_complete_family_level(self, fix_complete_family_level):
         with open(fix_complete_family_level, 'r') as f:
             lines = f.readlines()
-        assert len(lines) == 522
+        assert len(lines) == 1314
 
     def test_complete_genus_level(self, fix_complete_genus_level):
         with open(fix_complete_genus_level, 'r') as f:
             lines = f.readlines()
-        assert len(lines) == 1312
+        assert len(lines) == 1314
 
     def test_complete_species_level(self, fix_complete_species_level):
         with open(fix_complete_species_level, 'r') as f:
