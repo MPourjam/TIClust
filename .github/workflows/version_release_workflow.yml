@@ -8,20 +8,26 @@ on:
 jobs:
 
   test: # Flow 0
-    name: Test the distribution 📦
+    name: Test the distribution 📦 (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     environment: test-environment
+    timeout-minutes: 150
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]  # 3.12 is what TACTIC's Docker image uses
     steps:
     - name: Checkout repository
       uses: actions/checkout@v2
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: "3.10"
+        python-version: ${{ matrix.python-version }}
     - name: Install dependencies
       run: pip install -r requirements.txt
-    - name: Run tests
-      run: pytest -k 'TestTICAnalysis'
+    - name: Run all tests
+      env:
+        PYTHONPATH: src
+      run: pytest -c test/pytest.ini test
 
 
   build:  # Flow 1
@@ -42,6 +48,15 @@ jobs:
       run: python3 -m pip install build --user
     - name: Build a binary wheel and a source tarball
       run: python3 -m build
+    - name: Check that the version is the tag
+      run: ls "dist/ticlust-${GITHUB_REF_NAME#v}-py3-none-any.whl"
+    - name: Run the built wheel in a clean environment
+      run: |
+        python3 -m venv /tmp/wheel-venv
+        /tmp/wheel-venv/bin/pip install dist/*.whl
+        mkdir /tmp/smoke && cp test/Minor_pseudo_sequences.fasta /tmp/smoke/
+        /tmp/wheel-venv/bin/ticlust -f /tmp/smoke/Minor_pseudo_sequences.fasta
+        test -s /tmp/smoke/TIC-WD/TIC-FullTaxonomy-Sequences.fasta
     - name: Store the distribution packages
       uses: actions/upload-artifact@v4
       with:
