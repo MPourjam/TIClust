@@ -1042,42 +1042,45 @@ CLUSTER_THRESHOLDS = [
 ]
 
 
+@pytest.fixture(scope='class', params=TIC_INIT_FILES)
+def fix_init_files(request):
+    return request.param
+
+
+@pytest.fixture(scope='class', params=CLUSTER_THRESHOLDS)
+def thresholds(request):
+    return request.param
+
+
+@pytest.fixture(scope='class')
+def tic_analysis_run(request, fix_init_files, thresholds):
+    fasta_file_path = pl.Path(fix_init_files.input_fasta).resolve()
+    zotu_table_path = fix_init_files.zotu_table if fix_init_files.zotu_table else None
+    tic_analysis = stic.TICAnalysis(fasta_file_path, zotu_table_path)
+    request.cls.tic_analysis = tic_analysis
+    tic_analysis.run(
+        cluster_thresholds_d={
+            "family": thresholds.fam_thr,
+            "genus": thresholds.gen_thr,
+            "species": thresholds.spe_thr
+        }
+    )
+    yield tic_analysis
+    tic_analysis.cleanup(full=True)
+
+
+@pytest.fixture(scope='class')
+def fix_parent_child_pairs():
+    tax_levels = stic.Taxonomy.level_tax_map
+    parent_child_pairs = []
+    for i in range(len(tax_levels) - 2):
+        for j in range(len(tax_levels) - 1, i, -1):
+            parent_child_pairs.append((tax_levels[i], tax_levels[j]))
+    return parent_child_pairs
+
+
+@pytest.mark.usefixtures("tic_analysis_run")
 class TestTICAnalysis:
-
-    @pytest.fixture(scope='class', params=TIC_INIT_FILES)
-    def fix_init_files(self, request):
-        return request.param
-
-    @pytest.fixture(scope='class', params=CLUSTER_THRESHOLDS)
-    def thresholds(self, request):
-        return request.param
-
-    @classmethod
-    @pytest.fixture(scope='class', autouse=True)
-    def setup_class(self, request, fix_init_files, thresholds):
-        self.fasta_file_path = pl.Path(fix_init_files.input_fasta).resolve()
-        self.zotu_table_path = fix_init_files.zotu_table if fix_init_files.zotu_table else None
-        self.tic_analysis = stic.TICAnalysis(self.fasta_file_path, self.zotu_table_path)
-        request.cls.tic_analysis = self.tic_analysis
-        self.tic_analysis.run(
-            cluster_thresholds_d={
-                "family": thresholds.fam_thr,
-                "genus": thresholds.gen_thr,
-                "species": thresholds.spe_thr
-            }
-        )
-
-    def teardown_class(self):
-        self.tic_analysis.cleanup(full=True)
-
-    @pytest.fixture(scope='class')
-    def fix_parent_child_pairs(self):
-        tax_levels = stic.Taxonomy.level_tax_map
-        parent_child_pairs = []
-        for i in range(len(tax_levels) - 2):
-            for j in range(len(tax_levels) - 1, i, -1):
-                parent_child_pairs.append((tax_levels[i], tax_levels[j]))
-        return parent_child_pairs
 
     def test_preserve_counts(self):
         output_fasta_path = self.tic_analysis.tic_output_fasta_path
