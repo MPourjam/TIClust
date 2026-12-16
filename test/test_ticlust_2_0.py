@@ -1189,6 +1189,63 @@ class TestBottomUp:
         tic.cleanup(full=True)
 
 
+# ----------------------------------------------------------------------------- Incertae Sedis inside a lineage
+
+class TestIncertaeSedis:
+    """
+    'Incertae Sedis' (SILVA's "unplaced") is kept as a name when a known name follows it, so the
+    known ranks below it are not lost. As the last known rank it stays unknown and is clustered.
+    """
+
+    @pytest.mark.parametrize("tax_str, kept", [
+        ("Bacteria;Bacillota;Clostridia;Lachnospirales;Incertae Sedis;Blautia",
+         "Bacteria;Bacillota;Clostridia;Lachnospirales;Incertae Sedis;Blautia"),
+        ("Bacteria;Bacillota;Clostridia;Incertae sedis;Incertae Sedis;Blautia",  # a chain, any case
+         "Bacteria;Bacillota;Clostridia;Incertae sedis;Incertae Sedis;Blautia"),
+        ("Bacteria;Bacillota;Clostridia;Lachnospirales;Lachnospiraceae;Incertae Sedis",  # last rank
+         "Bacteria;Bacillota;Clostridia;Lachnospirales;Lachnospiraceae"),
+        ("Bacteria;Bacillota;Clostridia;Lachnospirales;Incertae Sedis;Incertae Sedis",
+         "Bacteria;Bacillota;Clostridia;Lachnospirales"),
+        ("Bacteria;Incertae Sedis;uncultured;Lachnospirales;Lachnospiraceae;Blautia",  # invalid name next
+         "Bacteria"),
+    ])
+    def test_kept_only_before_a_known_name(self, tax_str, kept):
+        assert stic.Taxonomy("tax=" + tax_str).tax_str == kept
+
+    def test_unplaced_silva_144_kingdom_is_kept_and_not_a_gap(self, tmp_path, caplog):
+        tax = stic.Taxonomy8("tax=Bacteria;Incertae Sedis;Candidatus Sumerlaeota;Sumerlaeia")
+        assert tax.tax_str == "Bacteria;Incertae Sedis;Candidatus Sumerlaeota;Sumerlaeia"
+        caplog.set_level(logging.WARNING)
+        write_fasta(tmp_path / "zotus.fasta", [
+            ("Zotu1", "Bacteria;Incertae Sedis;Candidatus Sumerlaeota;", "ACGT" * 20),
+            ("Zotu2", "Bacteria;Bacillati;Bacillota;", "ACGT" * 20),
+        ])
+        stic.TICAnalysis(tmp_path / "zotus.fasta", silva_144_taxonomy=True).cleanup(full=True)
+        assert not any("no Kingdom" in record.getMessage() for record in caplog.records)
+
+    def test_known_genus_under_an_unplaced_family_is_kept(self, tmp_path):
+        rng = random.Random(40)
+        records = [
+            ("Zotu1", "Bacteria;Bacillota;Clostridia;Lachnospirales;Incertae Sedis;Blautia;", random_seq(rng)),
+            ("Zotu2", "Bacteria;Bacillota;Clostridia;Lachnospirales;Lachnospiraceae;Incertae Sedis;", random_seq(rng)),
+        ]
+        tic = run_tic(tmp_path, records, {"Zotu1": [10, 2], "Zotu2": [5, 1]})
+        result = lineages(tic.tic_output_fasta_path)
+        assert result["Zotu1"][:6] == [
+            "Bacteria", "Bacillota", "Clostridia", "Lachnospirales", "Incertae Sedis", "Blautia"
+        ]
+        assert re.fullmatch(r"SOTU\d+", result["Zotu1"][6])
+        assert result["Zotu2"][4] == "Lachnospiraceae" and re.fullmatch(r"GOTU\d+", result["Zotu2"][5])
+        assert ["Incertae Sedis", "Blautia"] in read_rows(tic.fotu_gotu_file_path)
+        assert table_taxonomy(tic.zotu_table_bact_file)["Zotu1"].startswith(
+            "Bacteria;Bacillota;Clostridia;Lachnospirales;Incertae Sedis;Blautia;"
+        )
+        # finished files stay readable: the map step gives the same file when run again on them
+        before = output_files(tic)
+        tic.write_fotu_gotu_map_to_file(tic.tic_output_fasta_path)
+        assert output_files(tic)["Map-FOTU-GOTU.tab"] == before["Map-FOTU-GOTU.tab"]
+
+
 # ----------------------------------------------------------------------------- Part C: same clusters as 1.0.9
 
 def test_default_settings_give_the_same_clusters_as_1_0_9(tmp_path):

@@ -66,6 +66,8 @@ class Taxonomy:
         'species'
     ]
     complete_taxonomy_length = len(level_tax_map)
+    # 'Incertae Sedis' (unplaced) is a valid rank when a known name follows it (see is_valid_rank)
+    incertae_rgx = re.compile(r"incertae", re.IGNORECASE)
     invalid_tax_rgx = [
         re.compile(r"uncultured", re.IGNORECASE),
         re.compile(r"unclassified", re.IGNORECASE),
@@ -80,8 +82,7 @@ class Taxonomy:
         re.compile(r"unfamily", re.IGNORECASE),
         re.compile(r"ungenus", re.IGNORECASE),
         re.compile(r"unspec", re.IGNORECASE),
-        # NOTE incertae sedis could have sublevels
-        re.compile(r"incertae", re.IGNORECASE),
+        incertae_rgx,
     ]
     # 'NA-Kingdom' is also how TIClust < 2.0 wrote an unknown Domain
     unknown_tax_reg = re.compile(
@@ -103,6 +104,8 @@ class Taxonomy:
         tax=kingdom;phylum;unclass;unorder;;genus;species;
         should be considered as invalid and only longest continuous known taxonomy should be
         considered which is tax=kingdom;phylum;
+        Exception: 'Incertae Sedis' followed by a known name is kept as a name
+        (e.g. ...;Lachnospirales;Incertae Sedis;Blautia), see is_valid_rank.
         """
         self.delimiter = delimiter if delimiter else self.delimiter
         tax_reg_match = self.tax_regex.search(tax_str)
@@ -177,9 +180,8 @@ class Taxonomy:
         clean_full_path = cls.hypo_full_tax_list.copy()
         tax_list_ = tax_str.split(delimiter)
         for ind, _ in enumerate(clean_full_path):
-            curr_tax = tax_list_[ind] if ind < len(tax_list_) else ''
-            if cls.is_valid_name(curr_tax):
-                clean_full_path[ind] = curr_tax
+            if cls.is_valid_rank(tax_list_, ind):
+                clean_full_path[ind] = tax_list_[ind]
 
         clean_longest_continuous_path = []
         for hypo_tax in clean_full_path:
@@ -202,6 +204,25 @@ class Taxonomy:
         if any(invalid_tax.search(name) for invalid_tax in cls.invalid_tax_rgx):
             return False
         return not cls.unknown_tax_reg.match(name)
+
+    @classmethod
+    def is_valid_rank(cls, ranks: List[str], ind: int) -> bool:
+        """
+        Like is_valid_name for ranks[ind], but an 'Incertae Sedis' rank counts as a name when the
+        next rank that is not 'Incertae Sedis' is a valid name: in
+        'Bacteria;Bacillota;Clostridia;Lachnospirales;Incertae Sedis;Blautia' the genus is kept.
+        As the last known rank it stays unknown, so TIC clusters that rank as usual.
+        """
+        ranks = ranks[:cls.complete_taxonomy_length]
+        name = ranks[ind] if ind < len(ranks) else ''
+        if cls.is_valid_name(name):
+            return True
+        if not cls.incertae_rgx.search(name):
+            return False
+        nxt = ind + 1
+        while nxt < len(ranks) and cls.incertae_rgx.search(ranks[nxt]):
+            nxt += 1
+        return nxt < len(ranks) and cls.is_valid_name(ranks[nxt])
 
     def _rank(self, level: str) -> str:
         return self.full_tax_list[self.level_tax_map.index(level)]
@@ -243,7 +264,8 @@ class Taxonomy:
         full_path = self.full_tax_list
         level_ind = self.level_tax_map.index(level)
         name = full_path[level_ind] if level_ind < len(full_path) else ''
-        return name if self.is_valid_name(name) else ''
+        # the full path is already cleaned: every rank is a kept name or an NA- placeholder
+        return name if name and not self.unknown_tax_reg.match(name) else ''
 
     def get_level(self, level: str) -> str:
         tax_level_ind = self.level_tax_map.index(level)
@@ -1735,11 +1757,12 @@ class TICAnalysis:
                     "silva_144_taxonomy=True, but no SILVA >= 144 Kingdom (a 2nd rank ending "
                     "in '-ati') was found in the input."
                 )
+            stripped = [[rank.strip() for rank in ranks] for ranks in raw_ranks]
             gaps = sum(
-                1 for ranks in raw_ranks
-                if len(ranks) > 2 and self.tax_cls.is_valid_name(ranks[0].strip())
-                and not self.tax_cls.is_valid_name(ranks[1].strip())
-                and self.tax_cls.is_valid_name(ranks[2].strip())
+                1 for ranks in stripped
+                if len(ranks) > 2 and self.tax_cls.is_valid_name(ranks[0])
+                and not self.tax_cls.is_valid_rank(ranks, 1)
+                and self.tax_cls.is_valid_name(ranks[2])
             )
             if gaps:
                 ticlust_logger.warning(

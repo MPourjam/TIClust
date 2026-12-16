@@ -11,10 +11,44 @@ to 5 Very high).
 
 ## [Unreleased]
 
-## [2.0.0] - not released yet
+### Changed
+- **`Incertae Sedis` inside a lineage is kept**: SILVA writes `Incertae Sedis` ("unplaced") for a rank whose
+  taxon has no formal place, e.g. `Bacteria;Bacillota;Clostridia;Lachnospirales;Incertae Sedis;Blautia`. When a
+  known name follows it (directly or after more `Incertae Sedis` ranks), it is now kept as a name, and the known ranks
+  below it are no longer lost. As the last known rank (`…;Lachnospiraceae;Incertae Sedis`) it stays unknown, and TIC
+  clusters that rank as before. With `--silva-144`, an `Incertae Sedis` Kingdom with a known phylum is kept too and no
+  longer counted as "a known phylum but no Kingdom".
+
+### Changes that affect your results
+Compared with 2.0.0.
+
+| Change | Effect | Affects | Reproduce the 2.0.0 result? |
+|---|---|---|---|
+| a. Known ranks below `Incertae Sedis` are kept | 3 Medium for those zOTUs | Input with `Incertae Sedis` followed by a known name | **No, and not wanted**: 2.0.0 lost the known names |
+
+#### a. Known ranks below `Incertae Sedis` are kept
+In 2.0.0 the lineage stopped at any `Incertae Sedis`: `…;Lachnospirales;Incertae Sedis;Blautia` became
+`…;Lachnospirales;FOTU…;GOTU…;SOTU…`, so the known genus was replaced by a made-up GOTU, and at a higher rank every
+known name below it was lost.
+
+**Effect: 3 Medium** for the zOTUs it applies to: they keep their known names, are no longer clustered at the ranks
+those names cover, and can join zOTUs of the same named genus. `Incertae Sedis` becomes a group name under its
+parent: all zOTUs in the `Incertae Sedis` family of one order form one family, as in SILVA. Other zOTUs are not
+affected. In SILVA 144's bacterial references, `Incertae Sedis` is followed by a known name in 8,026 lineages at
+family, 1,639 at class and 864 at order (about 2 %), and 2,438 at Kingdom (only read with `--silva-144`).
+
+**Affects:** you, if all of these apply:
+- **Interface:** `ticlust` or `TICAnalysis`.
+- **Your run:** input taxonomy with `Incertae Sedis` (any case, also inside a longer name) followed by a known name,
+  e.g. from SINA with SILVA.
+- **Files you used downstream:** all output files with taxonomy, the SOTU table and the maps.
+
+**Reproduce the 2.0.0 result: No, and not wanted.** 2.0.0 discarded known taxonomy.
+
+## [2.0.0] - 2026-12-07
 
 TACTIC pins its TIClust version, so TACTIC results only change when TACTIC moves to 2.0.0 (see
-`../tactic_pipeline/PLAN.md` in the TACTIC repository).
+`PLAN.md` in the TACTIC repository).
 
 ### a. SILVA 144 and newer: 8 ranks (`--silva-144`)
 - **SILVA's Kingdom rank**: since release 144, SILVA puts a Kingdom (e.g. *Bacillati*) between Domain and Phylum and
