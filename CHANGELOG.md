@@ -11,6 +11,10 @@ to 5 Very high).
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-16
+
+Release candidate: 2.1.0rc1. TACTIC 1.1.0 pins exactly this version (`ticlust==2.1.0`).
+
 ### Changed
 - **`Incertae Sedis` inside a lineage is kept**: SILVA writes `Incertae Sedis` ("unplaced") for a rank whose
   taxon has no formal place, e.g. `Bacteria;Bacillota;Clostridia;Lachnospirales;Incertae Sedis;Blautia`. When a
